@@ -126,15 +126,17 @@ _DUMMY_HASH = generate_password_hash("dummy-password")
 # MONGODB ATLAS  (users · đuôi cấm/cho phép · domain cấm)
 # ==========================================
 # Khuyến nghị: đặt MONGODB_URI trong Environment của Render thay vì để trong code.
-MONGODB_URI = os.environ.get("MONGODB_URI") or (
-    "mongodb+srv://nhattanseo3105_db_user:HeSauzpD4Vn3fbfA@cluster0.lhnikju.mongodb.net/?appName=Cluster0"
-)
+MONGODB_URI = os.environ.get("MONGODB_URI", "").strip()
 MONGODB_DB = os.environ.get("MONGODB_DB", "domain_checker")
 
 ADMIN_USERNAME = "admin"                      # CHỈ tài khoản tên "admin" mới có quyền quản trị
-DEFAULT_ADMIN_PASSWORD = os.environ.get("ADMIN_DEFAULT_PASSWORD") or "ares#3105"
+DEFAULT_ADMIN_PASSWORD = os.environ.get("ADMIN_DEFAULT_PASSWORD", "")
+if DEFAULT_ADMIN_PASSWORD and len(DEFAULT_ADMIN_PASSWORD) < 12:
+    log.warning("ADMIN_DEFAULT_PASSWORD phải có ít nhất 12 ký tự để tạo admin mới")
+    DEFAULT_ADMIN_PASSWORD = ""
 
 REGISTRARS = ["Namecheap", "GoDaddy", "Dynadot", "Spaceship", "SAV"]
+RULE_REGISTRARS = REGISTRARS + ["Regery", "HostHongKong"]
 
 KW_ACTIVE, KW_DISABLED = "active", "disabled"          # trạng thái keyword cấm theo nhà cung cấp
 KW_MAX_PER_PROVIDER = 5000
@@ -155,6 +157,8 @@ DEFAULT_RULES = {
     "Dynadot": {"banned": [".it", ".org"], "allowed": [], "keywords": []},
     "Spaceship": {"banned": [".de"], "allowed": [".uk", ".my"], "keywords": []},
     "SAV": {"banned": [], "allowed": [], "keywords": []},
+    "Regery": {"banned": [], "allowed": [], "keywords": []},
+    "HostHongKong": {"banned": [], "allowed": [], "keywords": []},
 }
 
 _db_state = {"client": None, "db": None, "fail_ts": -1e9}
@@ -194,7 +198,7 @@ def _ensure_schema(db):
     db.tld_rules.create_index("registrar", unique=True)
     _ensure_extra_schema(db)
     now = _now()
-    if db.users.find_one({"username_lower": ADMIN_USERNAME}, {"_id": 1}) is None:
+    if DEFAULT_ADMIN_PASSWORD and db.users.find_one({"username_lower": ADMIN_USERNAME}, {"_id": 1}) is None:
         try:
             db.users.insert_one({
                 "username": ADMIN_USERNAME, "username_lower": ADMIN_USERNAME,
@@ -205,7 +209,7 @@ def _ensure_schema(db):
             log.warning("Đã tạo tài khoản admin mặc định — hãy đổi mật khẩu sau khi đăng nhập.")
         except DuplicateKeyError:
             pass
-    for reg in REGISTRARS:
+    for reg in RULE_REGISTRARS:
         if db.tld_rules.find_one({"registrar": reg}, {"_id": 1}) is None:
             try:
                 db.tld_rules.insert_one({"registrar": reg, **copy.deepcopy(DEFAULT_RULES[reg]),
@@ -237,7 +241,7 @@ def get_db():
             return db
         except Exception as e:  # noqa: BLE001
             _db_state["fail_ts"] = now
-            log.error("Không kết nối được MongoDB: %s", e)
+            log.error("Không kết nối được MongoDB (%s)", type(e).__name__)
             return None
 
 
@@ -453,7 +457,7 @@ def _rule_to_lists(rule):
 
 
 def _default_config():
-    return ({r: _compile_rule(**DEFAULT_RULES[r]) for r in REGISTRARS}, {})
+    return ({r: _compile_rule(**DEFAULT_RULES[r]) for r in RULE_REGISTRARS}, {})
 
 
 _cfg = {"ts": -1e9, "rules": None, "blocks": None, "kw": None}   # kw: {registrar: tuple(keyword đang bật)}
@@ -474,6 +478,7 @@ def get_config(force=False):
             return _cfg["rules"], _cfg["blocks"]
         db = get_db()
         if db is None:
+            _cfg["verified"] = False
             if _cfg["rules"] is None:
                 _cfg["rules"], _cfg["blocks"] = _default_config()
             if _cfg["kw"] is None:
@@ -494,8 +499,9 @@ def get_config(force=False):
             for doc in db.provider_banned_keywords.find({"status": KW_ACTIVE}, {"provider": 1, "normalized_keyword": 1}):
                 if doc.get("provider") in rules and doc.get("normalized_keyword"):
                     kw_acc.setdefault(doc["provider"], []).append(doc["normalized_keyword"])
-            _cfg.update(rules=rules, blocks=blocks, kw={p: tuple(v) for p, v in kw_acc.items()}, ts=now)
+            _cfg.update(rules=rules, blocks=blocks, kw={p: tuple(v) for p, v in kw_acc.items()}, ts=now, verified=True)
         except PyMongoError as e:
+            _cfg["verified"] = False
             log.error("Lỗi nạp cấu hình từ MongoDB: %s", e)
             if _cfg["rules"] is None:
                 _cfg["rules"], _cfg["blocks"] = _default_config()
@@ -514,7 +520,7 @@ def get_provider_keywords():
 def rules_summary():
     rules, _ = get_config()
     out = []
-    for reg in REGISTRARS:
+    for reg in RULE_REGISTRARS:
         r = rules[reg]
         lines = []
         if r["banned"]:
@@ -4451,7 +4457,7 @@ def index():
         session["csrf"] = secrets.token_urlsafe(32)
     return render_template_string(
         HTML_TEMPLATE, username=session["user"], csrf_token=session["csrf"],
-        is_admin=is_admin(), registrars=REGISTRARS, rules_summary=rules_summary(),
+        is_admin=is_admin(), registrars=RULE_REGISTRARS, rules_summary=rules_summary(),
         check_options=get_check_options(), check_option_defs=CHECK_OPTIONS,
         gd_vat_pct=("%g" % (GD_VAT_RATE * 100)),
         gd_rate=format(int(round(GD_USD_VND)), ",").replace(",", "."),
@@ -4890,7 +4896,7 @@ def api_admin_check_options_save():
 @admin_guard
 def api_admin_rules():
     rules, _ = get_config(force=True)
-    return jsonify(rules={r: _rule_to_lists(rules[r]) for r in REGISTRARS})
+    return jsonify(rules={r: _rule_to_lists(rules[r]) for r in RULE_REGISTRARS})
 
 
 @app.route("/api/admin/rules/save", methods=["POST"])
@@ -4901,7 +4907,7 @@ def api_admin_rules_save():
         return _no_db()
     data = request.get_json(silent=True) or {}
     reg = data.get("registrar")
-    if reg not in REGISTRARS:
+    if reg not in RULE_REGISTRARS:
         return jsonify(error="Nhà cung cấp không hợp lệ"), 400
     banned, b1 = _clean_list(data.get("banned"), normalize_suffix)
     allowed, b2 = _clean_list(data.get("allowed"), normalize_suffix)
@@ -4928,7 +4934,7 @@ def api_admin_rules_reset():
     if db is None:
         return _no_db()
     reg = (request.get_json(silent=True) or {}).get("registrar")
-    if reg not in REGISTRARS:
+    if reg not in RULE_REGISTRARS:
         return jsonify(error="Nhà cung cấp không hợp lệ"), 400
     db.tld_rules.update_one(
         {"registrar": reg},
@@ -4965,7 +4971,7 @@ def api_admin_blocks_add():
     if db is None:
         return _no_db()
     data = request.get_json(silent=True) or {}
-    regs = [r for r in REGISTRARS if r in (data.get("registrars") or [])]
+    regs = [r for r in RULE_REGISTRARS if r in (data.get("registrars") or [])]
     if not regs:
         return jsonify(error="Hãy chọn ít nhất 1 nhà cung cấp"), 400
     domains = extract_domains(data.get("domains", ""))
@@ -4999,7 +5005,7 @@ def api_admin_blocks_remove():
     if not domain:
         return jsonify(error="Thiếu domain"), 400
     if reg:
-        if reg not in REGISTRARS:
+        if reg not in RULE_REGISTRARS:
             return jsonify(error="Nhà cung cấp không hợp lệ"), 400
         db.domain_blocks.update_one({"domain": domain}, {"$pull": {"registrars": reg}})
         db.domain_blocks.delete_one({"domain": domain, "registrars": {"$size": 0}})
@@ -5010,7 +5016,7 @@ def api_admin_blocks_remove():
 
 
 # ---------------- helper chung cho 2 tính năng admin mới ----------------
-_PROVIDER_BY_LOWER = {r.lower(): r for r in REGISTRARS}
+_PROVIDER_BY_LOWER = {r.lower(): r for r in RULE_REGISTRARS}
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
@@ -5077,7 +5083,7 @@ def api_admin_providers():
             c["active"] += row["n"]
     return jsonify(success=True, data=[
         {"id": r, "name": r, "total": counts.get(r, {}).get("total", 0), "active": counts.get(r, {}).get("active", 0)}
-        for r in REGISTRARS])
+        for r in RULE_REGISTRARS])
 
 
 @app.route("/api/admin/providers/<provider>/banned-keywords", methods=["GET"])
@@ -5405,864 +5411,615 @@ except Exception:  # noqa: BLE001
 # DOMAIN CART CHECKER - WEB EDITION
 # ==========================================
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple, Set
-from collections import OrderedDict
-import copy
+from typing import Dict, List, Optional, Tuple
+from collections import OrderedDict, Counter
+from decimal import InvalidOperation
+D = Decimal
+ZERO = D("0")
+PROVIDER_DISPLAY = {p.upper(): p for p in RULE_REGISTRARS}
+PROVIDER_RE = r"Namecheap|Dynadot|GoDaddy|Spaceship|Regery|Host\s*Hong\s*Kong|SAV"
+PROVIDER_HEAD = re.compile(r"^(" + PROVIDER_RE + r")(?=\s|:|$)\s*:?\s*", re.I)
+ORDER_RE = re.compile(r"(DM-[A-Z0-9]+)\s*[-–—]\s*", re.I)
+PRICE_DIFF_USD, PRICE_DIFF_VND = D("10"), D("260000")
+PRICE_DIFF_REPORT_USD, PRICE_DIFF_REPORT_VND = D("20"), D("460000")
+PRICE_MAX_USD, PRICE_MAX_VND = D("50"), D("1300000")
+USD_TO_VND = D(str(_float_env("CART_USD_VND", 26000)))
+if not USD_TO_VND.is_finite() or USD_TO_VND <= 0:
+    USD_TO_VND = D("26000")
+MAX_CART_DOMAINS = 1000
+class CartInputError(ValueError):
+    pass
 
 @dataclass
 class DomainItem:
     domain: str
-    price: float
+    price: Decimal
     currency: str = "USD"
-    raw_price: str = ""
-
 @dataclass
 class OrderGroup:
     provider: str
     order_id: str
     group_name: str
-    full_header: str
     domains: List[DomainItem] = field(default_factory=list)
-
 @dataclass
 class CartItem:
     domain: str
-    price: float
-    currency: str = "USD"
-    raw_price: str = ""
-    icann: float = 0.0
-
+    price: Decimal
+    icann: Decimal = ZERO
 @dataclass
 class CartData:
     provider: str
     items: List[CartItem] = field(default_factory=list)
-    total: Optional[float] = None
-    tax_fees: Optional[float] = None
+    total: Optional[Decimal] = None
+    subtotal: Optional[Decimal] = None
+    tax_fees: Optional[Decimal] = None
+    discount: Decimal = ZERO
     currency: str = "USD"
-    extra_fee: float = 0.0   # phí nhập tay (Regery) – chia đều cho mọi domain trong cart
+    extra_fee: Decimal = ZERO
+    errors: List[str] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
+    final_prices: Dict[str, Decimal] = field(default_factory=dict)
 
-def clean_domain(text: str) -> str:
-    text = text.strip().lower()
-    text = re.sub(r"^https?://", "", text)
-    text = re.sub(r"^www\.", "", text)
-    match = re.search(r"([a-z0-9]([a-z0-9\-]{0,61}[a-z0-9])?\.)+[a-z]{2,}", text)
-    return match.group(0) if match else text
-
-def parse_price(text: str) -> Tuple[float, str]:
-    text = text.strip().replace("\u00a0", " ")
-    upper = text.upper()
-    is_vnd = any(x in upper for x in ["₫", "VND", "VNĐ", "Đ"])
-    num = re.sub(r"[^\d.,]", "", text)
-    if is_vnd:
-        num = num.replace(".", "").replace(",", "")
-        try:
-            return float(num), "VND"
-        except Exception:
-            return 0.0, "VND"
-
-    if "," in num and "." in num:
-        if num.rfind(",") > num.rfind("."):
-            num = num.replace(".", "").replace(",", ".")
-        else:
-            num = num.replace(",", "")
-    elif "," in num and "." not in num:
-        num = num.replace(",", ".")
+def clean_domain(value):
+    value = value.strip().lower().rstrip(".")
+    value = re.sub(r"^https?://", "", value).split("/")[0]
+    value = re.sub(r"^www\.", "", value)
     try:
-        return float(num), "USD"
-    except Exception:
-        return 0.0, "USD"
+        value = value.encode("idna").decode("ascii")
+    except UnicodeError:
+        return ""
+    parts = value.split(".")
+    if len(parts) < 2 or len(value) > 253 or not re.fullmatch(r"(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})", parts[-1]):
+        return ""
+    if any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", x) for x in parts):
+        return ""
+    return value
 
-def normalize_currency(curr: str) -> str:
-    if not curr:
-        return "USD"
-    c = (
-        curr.upper()
-        .replace("USDT", "USD")
-        .replace("VNĐ", "VND")
-        .replace("₫", "VND")
-        .replace("Đ", "VND")
-    )
-    if "VND" in c:
-        return "VND"
-    return "USD"
+def normalize_currency(curr):
+    return "VND" if re.search(r"VND|VNĐ|₫|Đ", curr or "", re.I) else "USD"
 
-def parse_original_list(text: str) -> List[OrderGroup]:
-    text = text.strip()
-    if not text:
-        return []
-
-    groups: List[OrderGroup] = []
-    current_provider = "UNKNOWN"
-
-    blocks = re.split(r"(?=DM-[A-Z0-9]+)", text, flags=re.I)
-
-    for block in blocks:
-        block = block.strip()
-        if not block:
-            continue
-
-        prov = re.match(r"^(NAMECHEAP|DYNADOT|GODADDY|SPACESHIP|REGERY|HOST\s*HONG\s*KONG|SAV)\s*", block, re.I)
-        if prov:
-            current_provider = re.sub(r"\s+", "", prov.group(1)).upper()
-            block = block[prov.end() :].strip()
-
-        header = re.match(r"(DM-[A-Z0-9]+)\s*-\s*(.+)", block, re.I | re.DOTALL)
-        if not header:
-            continue
-
-        order_id = header.group(1).upper()
-        rest = header.group(2).strip()
-
-        lines = [l.strip() for l in rest.splitlines() if l.strip()]
-        group_name = ""
-        domains: List[DomainItem] = []
-
-        for line in lines:
-            m = re.match(
-                r"([a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}"
-                r"\s+([\d.,]+)\s*(USD|USDT|VND|VNĐ|₫)?",
-                line,
-                re.I,
-            )
-            if m:
-                domain = clean_domain(m.group(0).split()[0])
-                price_str = m.group(3)
-                raw_curr = m.group(4) or ""
-                if not raw_curr and any(x in line.upper() for x in ["₫", "VND", "VNĐ"]):
-                    raw_curr = "VND"
-                curr = normalize_currency(raw_curr or "USD")
-                price, detected = parse_price(price_str)
-                if curr == "VND" and detected != "VND":
-                    try:
-                        price = float(re.sub(r"[^\d]", "", price_str.replace(",", "")))
-                    except Exception:
-                        pass
-                domains.append(DomainItem(domain, price, curr, price_str))
-            else:
-                if not group_name and not re.search(r"\d+\.\d+", line):
-                    group_name = line.strip(" -")
-
-        if not group_name:
-            first_dom = domains[0].domain if domains else ""
-            idx = rest.lower().find(first_dom)
-            if idx > 0:
-                group_name = rest[:idx].strip(" -\n\t")
-
-        groups.append(
-            OrderGroup(
-                provider=current_provider,
-                order_id=order_id,
-                group_name=group_name,
-                full_header=f"{current_provider} {order_id} - {group_name}",
-                domains=domains,
-            )
-        )
-    return groups
-
-def parse_cart(text: str) -> CartData:
-    text = text.strip()
-    provider = "UNKNOWN"
-    lower = text.lower()
-    if "namecheap" in lower:
-        provider = "NAMECHEAP"
-    elif "dynadot" in lower:
-        provider = "DYNADOT"
-    elif "godaddy" in lower:
-        provider = "GODADDY"
-    elif "spaceship" in lower:
-        provider = "SPACESHIP"
-    elif "regery" in lower:
-        provider = "REGERY"
-    elif re.search(r"host\s*hong\s*kong", lower):
-        provider = "HOSTHONGKONG"
-    elif "sav" in lower:
-        provider = "SAV"
-
-    items: List[CartItem] = []
-    lines = [l.strip() for l in text.splitlines() if l.strip()]
-
-    PURE_DOMAIN_RE = re.compile(
-        r"^[a-z0-9]([a-z0-9\-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9\-]{0,61}[a-z0-9])?)+$",
-        re.I,
-    )
-
-    def is_pure_domain_line(s: str) -> bool:
-        s = s.strip().lower()
-        if not s or " " in s or "\t" in s:
-            return False
-        return bool(PURE_DOMAIN_RE.match(s))
-
-    i = 0
-    while i < len(lines):
-        line = lines[i]
-        if is_pure_domain_line(line):
-            domain = clean_domain(line)
-            price = 0.0
-            icann = 0.0
-            raw = ""
-            currency = "USD"
-
-            j = i + 1
-            while j < len(lines):
-                next_line = lines[j]
-                next_lower = next_line.lower()
-
-                if any(
-                    x in next_lower
-                    for x in ["subtotal", "total:", "tax & fees", "taxes", "tax &"]
-                ):
-                    break
-                if is_pure_domain_line(next_line):
-                    break
-
-                if re.search(r"\d", next_line):
-                    val, curr = parse_price(next_line)
-                    prev_line = lines[j - 1].lower() if j > i else ""
-                    if "icann" in next_lower or "icann" in prev_line:
-                        icann = val
-                    elif raw == "":
-                        price = val
-                        currency = curr
-                        raw = next_line
-                j += 1
-
-            items.append(
-                CartItem(
-                    domain=domain,
-                    price=price,
-                    currency=currency,
-                    raw_price=raw,
-                    icann=icann,
-                )
-            )
-            i = j - 1
-        i += 1
-
-    total = None
-    total_currency = "USD"
-    # ưu tiên dòng "Total"; không có mới dùng "Subtotal"
-    for key in ("total", "subtotal"):
-        for idx, ln in enumerate(lines):
-            if re.match(rf"^{key}\b", ln, re.I):
-                rest = re.sub(rf"^{key}\b[:\s]*", "", ln, flags=re.I).strip()
-                if rest and re.search(r"\d", rest):
-                    total, total_currency = parse_price(rest)
-                elif idx + 1 < len(lines) and re.search(r"\d", lines[idx + 1]):
-                    total, total_currency = parse_price(lines[idx + 1])
-                if total is not None:
-                    break
-        if total is not None:
-            break
-
-    tax_fees = None
-    for idx, ln in enumerate(lines):
-        if re.match(r"^(tax\s*&\s*fees|taxes?\s*&\s*fees|tax|fees)\b", ln, re.I):
-            rest = re.sub(
-                r"^(tax\s*&\s*fees|taxes?\s*&\s*fees|tax|fees)\b[:\s]*",
-                "",
-                ln,
-                flags=re.I,
-            ).strip()
-            if rest and re.search(r"\d", rest):
-                tax_fees, _ = parse_price(rest)
-            elif idx + 1 < len(lines) and re.search(r"\d", lines[idx + 1]):
-                tax_fees, _ = parse_price(lines[idx + 1])
-            break
-
-    cart_currency = total_currency
-    if any(it.currency == "VND" for it in items):
-        cart_currency = "VND"
-
-    return CartData(
-        provider=provider,
-        items=items,
-        total=total,
-        tax_fees=tax_fees,
-        currency=cart_currency,
-    )
-
-def is_banned_via_mongo(domain: str, provider: str) -> bool:
-    provider_map = {
-        "NAMECHEAP": "Namecheap",
-        "GODADDY": "GoDaddy",
-        "DYNADOT": "Dynadot",
-        "SPACESHIP": "Spaceship",
-        "SAV": "SAV"
-    }
-    reg = provider_map.get(provider.upper())
-    if not reg:   # REGERY / UNKNOWN: chưa có bộ quy tắc đuôi cấm riêng → không chặn
-        return False
-    results, can_buy = check_buyability(domain)
-    # results format: { registrar: {"ok": bool, "reason": str} }
-    # if it's not ok, it's banned/blocked
-    return not results[reg]["ok"]
-
-def split_extra_fee(cart: CartData) -> Dict[str, float]:
-    """Chia đều cart.extra_fee cho TẤT CẢ domain trong cart (dư/thiếu do làm tròn dồn vào domain cuối)."""
-    fee = float(cart.extra_fee or 0.0)
-    doms = list(OrderedDict.fromkeys(i.domain for i in cart.items))
-    if not doms or fee == 0:
-        return {d: 0.0 for d in doms}
-    nd = 0 if (cart.currency or "USD") == "VND" else 2
-    share = round(fee / len(doms), nd)
-    out = {d: share for d in doms}
-    out[doms[-1]] = round(fee - share * (len(doms) - 1), nd)
-    return out
-
-def get_final_prices(cart: CartData) -> Dict[str, float]:
-    fee_share = split_extra_fee(cart)
-    prices: Dict[str, float] = {}
-    for item in cart.items:
-        prices[item.domain] = item.price + item.icann + fee_share.get(item.domain, 0.0)
-    return prices
-
-def allocate_tax_fees(cart: CartData, domains: List[str]) -> Dict[str, float]:
-    """Giá mỗi domain = giá niêm yết + ICANN (+ fee Regery chia đều).
-    Chỉ khi tổng giỏ hàng CAO HƠN tổng các dòng (tức có thuế/phí phát sinh) thì phần chênh mới được
-    chia theo tỷ lệ cho các domain. Total thấp hơn (giảm giá / Subtotal không gồm ICANN) → giữ nguyên giá dòng."""
-    base = get_final_prices(cart)
-    is_vnd = (cart.currency or "USD") == "VND"
-    nd = 0 if is_vnd else 2
-
-    ordered = [d for d in domains if d in base]
-    if not ordered:
-        return {}
-
-    def _r(v):
-        return round(v) if is_vnd else round(v, 2)
-
-    sum_all = sum(base.values())                     # mọi domain trong giỏ
-    sum_base = sum(base[d] for d in ordered)
-
-    tax = 0.0
-    if cart.total is not None and cart.total > 0:
-        tax = cart.total + (cart.extra_fee or 0.0) - sum_all
-    elif cart.tax_fees is not None and cart.tax_fees > 0:
-        tax = float(cart.tax_fees)
-
-    if sum_base <= 0 or tax < (0.5 if is_vnd else 0.005):
-        return {d: _r(base[d]) for d in ordered}
-
-    shares = [round(base[d] / sum_base * tax, nd) for d in ordered]
-    shares[-1] = round(tax - sum(shares[:-1]), nd)
-    return {d: _r(base[d] + sh) for d, sh in zip(ordered, shares)}
-
-PRICE_DIFF_USD = 10.0
-PRICE_DIFF_VND = 260_000.0
-PRICE_DIFF_REPORT_USD = 20.0
-PRICE_DIFF_REPORT_VND = 460_000.0
-PRICE_MAX_USD = 50.0
-PRICE_MAX_VND = 1_300_000.0
-USD_TO_VND = 26_000.0
-
-def _norm_curr(curr: str) -> str:
-    c = (curr or "USD").upper()
-    if "VND" in c or c in ("₫", "Đ"):
-        return "VND"
-    return "USD"
-
-def price_to_vnd(price: float, currency: str) -> float:
-    if _norm_curr(currency) == "VND":
-        return float(price)
-    return float(price) * USD_TO_VND
-
-def prices_for_compare(
-    price_a: float, curr_a: str, price_b: float, curr_b: str
-) -> Tuple[float, float, str, float]:
-    ca = _norm_curr(curr_a)
-    cb = _norm_curr(curr_b)
-    if ca == "USD" and cb == "USD":
-        return float(price_a), float(price_b), "USD", PRICE_DIFF_USD
-    return (
-        price_to_vnd(price_a, ca),
-        price_to_vnd(price_b, cb),
-        "VND",
-        PRICE_DIFF_VND,
-    )
-
-def prices_for_report(
-    price_a: float, curr_a: str, price_b: float, curr_b: str
-) -> Tuple[float, float, str, float]:
-    ca = _norm_curr(curr_a)
-    cb = _norm_curr(curr_b)
-    if ca == "USD" and cb == "USD":
-        return float(price_a), float(price_b), "USD", PRICE_DIFF_REPORT_USD
-    return (
-        price_to_vnd(price_a, ca),
-        price_to_vnd(price_b, cb),
-        "VND",
-        PRICE_DIFF_REPORT_VND,
-    )
-
-def compare(groups: List[OrderGroup], cart: CartData, ignore_banned: bool = False) -> Dict:
-    provider = cart.provider
-    if provider == "UNKNOWN" and groups:
-        provider = groups[0].provider
-
-    all_original = {}
-    for g in groups:
-        for d in g.domains:
-            all_original[d.domain] = {"group": g, "item": d, "provider": provider}
-
-    cart_map = {c.domain: c for c in cart.items}
-    cart_set = set(cart_map.keys())
-    matched = [d for d in all_original if d in cart_set]
-    missing = [d for d in all_original if d not in cart_set]
-    extra = [d for d in cart_set if d not in all_original]
-    banned_all = [d for d in all_original if is_banned_via_mongo(d, all_original[d]["provider"])]
-    missing_set = set(missing)
-    banned_missing = [d for d in banned_all if d in missing_set]      # cấm + thiếu → vàng
-    banned_cart = [d for d in banned_all if d in cart_set]            # cấm + đang trong giỏ
-    banned = [] if ignore_banned else banned_all                      # "Bỏ qua" → vẫn mua bình thường
-
-    final_prices = get_final_prices(cart)
-    currency = cart.currency or "USD"
-
-    price_zero: List[str] = []
-    price_high: List[str] = []
-    price_diff: List[Tuple[str, float, float]] = []
-
-    for domain, citem in cart_map.items():
-        cart_price = final_prices.get(domain, citem.price)
-        curr = citem.currency or currency
-
-        if cart_price == 0:
-            price_zero.append(domain)
-
-        if curr == "VND":
-            if cart_price > PRICE_MAX_VND:
-                price_high.append(domain)
+MONEY_RE = re.compile(r"^\s*(?P<sign>[-−+]?)\s*(?P<pre>USDT|USD|VND|VNĐ|US\$|\$|₫|đ)?\s*(?P<num>\d[\d., ]*)\s*(?P<post>USDT|USD|VND|VNĐ|US\$|\$|₫|đ)?\s*$", re.I)
+def parse_price(text, default_currency="USD"):
+    text = str(text).strip().replace("\u00a0", " ").replace("\u202f", " ")
+    m = MONEY_RE.fullmatch(text)
+    if not m:
+        raise CartInputError("Không đọc được số tiền: " + text[:80])
+    markers = [normalize_currency(i) for i in (m["pre"], m["post"]) if i]
+    if len(set(markers)) > 1:
+        raise CartInputError("Đơn vị tiền tệ mâu thuẫn")
+    curr = markers[0] if markers else default_currency
+    n = m["num"].strip()
+    if " " in n:
+        if not re.fullmatch(r"\d{1,3}(?: \d{3})+(?:[.,]\d{1,2})?", n):
+            raise CartInputError("Định dạng tiền không hợp lệ: " + text[:80])
+        n = n.replace(" ", "")
+    if curr == "VND":
+        if re.fullmatch(r"\d{1,3}(?:[.,]\d{3})+", n):
+            n = re.sub(r"[.,]", "", n)
+        elif re.fullmatch(r"\d+(?:[.,]0{1,2})?", n):
+            n = n.replace(",", ".")
         else:
-            if cart_price > PRICE_MAX_USD:
-                price_high.append(domain)
-
-        if domain in all_original:
-            orig_item = all_original[domain]["item"]
-            orig_price = orig_item.price
-            orig_curr = orig_item.currency or "USD"
-            va, vb, _unit, threshold = prices_for_compare(
-                orig_price, orig_curr, cart_price, curr
-            )
-            if vb - va > threshold:
-                price_diff.append((domain, orig_price, cart_price))
-
-    return {
-        "provider": provider,
-        "matched": matched,
-        "missing": missing,
-        "extra": extra,
-        "banned": banned,
-        "banned_all": banned_all,
-        "banned_missing": banned_missing,
-        "banned_cart": banned_cart,
-        "banned_ignored": bool(ignore_banned and banned_cart),
-        "banned_block": [] if ignore_banned else banned_cart,
-        "price_zero": price_zero,
-        "price_high": price_high,
-        "price_diff": price_diff,
-        "groups": groups,
-        "cart": cart,
-        "final_prices": final_prices,
-    }
-
-def format_vnd(value: float) -> str:
-    return f"{value:,.0f}".replace(",", ".")
-
-def format_usd_unit(value: float) -> str:
-    return f"{value:.2f}".replace(".", ",")
-
-def format_usd_total(value: float) -> str:
-    return f"${value:.2f}"
-
-def clean_group_name(name: str) -> str:
-    if "-" in name:
-        name = name.split("-", 1)[1]
-    return name.strip()
-
-def output_step1(groups: List[OrderGroup]) -> str:
-    return "\n".join(d.domain for g in groups for d in g.domains)
-
-def output_step2_text(result: Dict) -> str:
-    display = {
-        "NAMECHEAP": "Namecheap",
-        "GODADDY": "GoDaddy",
-        "DYNADOT": "Dynadot",
-        "SPACESHIP": "Spaceship",
-        "SAV": "SAV",
-        "REGERY": "Regery",
-        "HOSTHONGKONG": "HostHongKong",
-    }.get(result["provider"], result["provider"])
-
-    lines = []
-    price_diff = result.get("price_diff", [])
-    extra = result.get("extra", [])
-
-    if price_diff or extra:
-        lines.append("# **⚠️ CẢNH BÁO LỖI NGHIÊM TRỌNG!!!**")
-        if price_diff:
-            diff_parts = []
-            for d, orig_p, cart_p in price_diff:
-                if orig_p >= 1000 or cart_p >= 1000:
-                    diff_parts.append(
-                        f"{d} (gốc {format_vnd(orig_p)} → cart {format_vnd(cart_p)} VNĐ)"
-                    )
-                else:
-                    diff_parts.append(f"{d} (gốc {orig_p:g} → cart {cart_p:g} USD)")
-            lines.append(
-                f"**[Giá cart cao hơn gốc >{PRICE_DIFF_USD}$ hoặc >{format_vnd(PRICE_DIFF_VND)} VNĐ: {', '.join(diff_parts)}]**"
-            )
-        if extra:
-            lines.append(f"**[Xuất hiện domain lạ: {', '.join(extra)}]**")
-        lines.append("")
-
-    lines.append(f"* Nhà cung cấp: {display} ✔️")
-
-    missing = result.get("missing", [])
-    if not missing and not extra:
-        lines.append("* Danh sách: Khớp hoàn toàn ✔️")
+            raise CartInputError("Giá VNĐ không hợp lệ: " + text[:80])
     else:
-        errs = []
-        if missing:
-            errs.append(f"Thiếu: {', '.join(missing)}")
-        if extra:
-            errs.append(f"Thừa: {', '.join(extra)}")
-        lines.append(f"* Danh sách: {'; '.join(errs)} ❌")
+        if re.fullmatch(r"\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?", n):
+            n = n.replace(",", "")
+        elif re.fullmatch(r"\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?", n):
+            n = n.replace(".", "").replace(",", ".")
+        elif re.fullmatch(r"\d+(?:[.,]\d{1,2})?", n):
+            n = n.replace(",", ".")
+        else:
+            raise CartInputError("Định dạng USD không hợp lệ: " + text[:80])
+    v = D(n) * (-1 if m["sign"] in ("-", "−") else 1)
+    if not v.is_finite() or abs(v) > D("100000000000"):
+        raise CartInputError("Số tiền vượt giới hạn")
+    return v, curr
 
-    banned = result.get("banned_all", result.get("banned", []))
-    if not banned:
-        lines.append("* Đuôi cấm: Không có ✔️")
-    elif result.get("banned_ignored"):
-        lines.append(f"* Đuôi cấm: Phát hiện đuôi cấm: {', '.join(banned)} ⚠️ (đã bỏ qua)")
-    else:
-        lines.append(f"* Đuôi cấm: Phát hiện đuôi cấm: {', '.join(banned)} ❌")
+def _price_currency(text):
+    m = MONEY_RE.fullmatch(text)
+    return normalize_currency(m["pre"] or m["post"]) if m and (m["pre"] or m["post"]) else ""
 
-    return "\n".join(lines)
+def _domain_line(line):
+    s = re.sub(r"^\s*[-*•]\s+", "", line).strip().replace("**", "").replace(chr(96), "")
+    parts = s.split(maxsplit=1)
+    if not parts:
+        return "", ""
+    domain = clean_domain(parts[0])
+    rest = parts[1].strip() if len(parts) > 1 else ""
+    if rest.startswith(("– ", "— ", "- ")):
+        rest = rest[2:].strip()
+    return domain, rest
 
-DEFAULT_TRC20_WALLET = "TRBfqJLUy84t6YvnPGFnju4HnRqgaigZvK"
+def _prov(value):
+    return re.sub(r"\s+", "", value).upper()
 
-def clean_wallet(value) -> str:
-    """Chuẩn hóa địa chỉ ví từ ô input: bỏ khoảng trắng/xuống dòng, giới hạn độ dài; rỗng → ví mặc định."""
-    w = re.sub(r"\s+", "", str(value or ""))[:100]
-    return w or DEFAULT_TRC20_WALLET
-
-def output_command_1(result: Dict, mention: str, wallet: str = "") -> str:
-    provider = result["provider"]
-    cart = result["cart"]
-    currency = cart.currency or "USD"
-
-    valid_domains: List[str] = []
-    group_map = OrderedDict()
-    for g in result["groups"]:
-        clean = clean_group_name(g.group_name)
-        if clean not in group_map:
-            group_map[clean] = []
-        for d in g.domains:
-            if d.domain in result["matched"] and d.domain not in result["banned"]:
-                group_map[clean].append(d.domain)
-                valid_domains.append(d.domain)
-
-    allocated = allocate_tax_fees(cart, valid_domains)
-
-    display = {
-        "NAMECHEAP": "Namecheap",
-        "GODADDY": "GoDaddy",
-        "DYNADOT": "Dynadot",
-        "SPACESHIP": "Spaceship",
-        "SAV": "SAV",
-        "REGERY": "Regery",
-        "HOSTHONGKONG": "HostHongKong",
-    }.get(provider, provider)
-
-    lines = [f"{mention} cần thanh toán domain cho SEO:", f"* Nhà cung cấp: {display}", ""]
-
-    for gname, domains in group_map.items():
-        if not domains:
+def parse_original_list(text):
+    groups, errors = [], []
+    provider, current = "UNKNOWN", None
+    for line_no, line in enumerate(text.replace("\u200b", "").splitlines(), 1):
+        s = line.strip().replace("**", "").replace("__", "").strip()
+        if not s:
             continue
-        lines.append(gname)
-        lines.append("Domain:")
-        for domain in domains:
-            price = allocated.get(domain, result["final_prices"].get(domain, 0.0))
-            if currency == "VND":
-                lines.append(f"* {domain} – {format_vnd(price)} VNĐ")
-            else:
-                lines.append(f"* {domain} – {format_usd_unit(price)} USD")
-        lines.append("")
-
-    if cart.total is not None:
-        total = cart.total + (cart.extra_fee or 0.0)
-        if allocated and total < sum(allocated.values()) - 0.005:
-            total = sum(allocated.values())
-    else:
-        total = sum(allocated.values()) if allocated else 0.0
-
-    if currency == "VND":
-        lines.append(f"Tổng số tiền thanh toán: {format_vnd(total)} VNĐ")
-    else:
-        lines.append(f"Tổng số tiền thanh toán: {format_usd_total(total)}")
-
-    # Chỉ HostHongKong mới thanh toán qua TRC20 → chỉ NCC này mới thêm dòng ví
-    if provider == "HOSTHONGKONG":
-        lines.append("TRC20")
-        lines.append(clean_wallet(wallet))
-
-    return "\n".join(lines)
-
-def output_command_2(result: Dict) -> str:
-    provider = result["provider"]
-    cart = result["cart"]
-    final_prices = result["final_prices"]
-    currency = cart.currency or "USD"
-
-    display = {
-        "NAMECHEAP": "Namecheap",
-        "GODADDY": "GoDaddy",
-        "DYNADOT": "Dynadot",
-        "SPACESHIP": "Spaceship",
-        "SAV": "SAV",
-        "REGERY": "Regery",
-        "HOSTHONGKONG": "HostHongKong",
-    }.get(provider, provider)
-
-    valid_all = [
-        d.domain
-        for g in result["groups"]
-        for d in g.domains
-        if d.domain in result["matched"] and d.domain not in result["banned"]
-    ]
-    allocated = allocate_tax_fees(cart, valid_all)
-
-    lines = [display]
-    for g in result["groups"]:
-        valid = [
-            d
-            for d in g.domains
-            if d.domain in result["matched"] and d.domain not in result["banned"]
-        ]
-        missing = [d.domain for d in g.domains if d.domain in result["missing"]]
-
-        if not valid and not missing:
-            continue
-
-        lines.append(f"{g.order_id} - {g.group_name}")
-
-        if not valid and missing:
-            lines.append(f"THIẾU TẤT CẢ ({', '.join(missing)})")
-        elif missing:
-            lines.append(f"THIẾU ({', '.join(missing)})")
-
-        for d in valid:
-            price = allocated.get(d.domain, final_prices.get(d.domain, d.price))
-            if currency == "VND":
-                lines.append(f"{d.domain} - {format_vnd(price)}")
-            else:
-                lines.append(f"{d.domain} - {price:.2f}")
-        lines.append("")
-    return "\n".join(lines).strip()
-
-def output_lech_gia(result: Dict) -> str:
-    cart = result["cart"]
-    currency = cart.currency or "USD"
-    is_vnd = currency == "VND"
-    threshold = PRICE_DIFF_REPORT_VND if is_vnd else PRICE_DIFF_REPORT_USD
-
-    matched_valid = [
-        d.domain
-        for g in result["groups"]
-        for d in g.domains
-        if d.domain in result["matched"] and d.domain not in result["banned"]
-    ]
-    allocated = allocate_tax_fees(cart, matched_valid)
-    final_prices = result["final_prices"]
-
-    def _fmt(v: float, unit: str) -> str:
-        if unit == "VND":
-            return format_vnd(v)
-        if abs(v - round(v)) < 1e-9:
-            return f"{v:g}"
-        return f"{v:.2f}".rstrip("0").rstrip(".")
-
-    # mỗi đơn (mã đơn) của từng SEO là 1 block
-    blocks: List[List[str]] = []
-    for g in result["groups"]:
-        gname = clean_group_name(g.group_name) or g.group_name or "SEO"
-        rows: List[str] = []
-        for d in g.domains:
-            if d.domain not in matched_valid:
+        head = PROVIDER_HEAD.match(s)
+        if head:
+            provider = _prov(head[1])
+            s = s[head.end():].strip()
+            if not s:
+                current = None
                 continue
-            cart_price = allocated.get(d.domain, final_prices.get(d.domain, 0.0))
-            va, vb, unit, thr = prices_for_report(d.price, d.currency or "USD", cart_price, currency)
-            if vb - va > thr:
-                rows.append(f"{d.domain} – Giá đề xuất của SEO: {_fmt(va, unit)} -> Giá thực tế: {_fmt(vb, unit)}")
-        if rows:
-            blocks.append([gname, f"Mã đơn: {g.order_id}"] + rows)
+        order = ORDER_RE.match(s)
+        if order:
+            ident = order[1].upper()
+            tail = s[order.end():].strip()
+            current = OrderGroup(provider, ident, tail)
+            groups.append(current)
+            # Fast Copy may place domain and price at the end of the header.
+            inline = re.search(r"(?<!\S)(\S+\.\S+)\s+(.+)$", tail)
+            if inline and clean_domain(inline[1]) and MONEY_RE.fullmatch(inline[2].strip()):
+                current.group_name = tail[:inline.start()].strip(" -–—")
+                s = inline[0]
+            else:
+                if inline and clean_domain(inline[1]):
+                    errors.append(f"Dòng {line_no}: không đọc được giá domain nằm trong header ({ident})")
+                continue
+        elif not current:
+            errors.append(f"Dòng {line_no}: chưa có mã đơn DM hợp lệ")
+            continue
+        domain, raw = _domain_line(s)
+        if not domain:
+            errors.append(f"Dòng {line_no}: không đọc được domain trong {current.order_id}")
+            continue
+        try:
+            price, curr = parse_price(raw)
+            if price < 0:
+                raise CartInputError("Giá âm")
+            current.domains.append(DomainItem(domain, price, curr))
+        except CartInputError:
+            errors.append(f"Dòng {line_no}: thiếu/sai giá của {domain} ({current.order_id})")
+    if not groups:
+        errors.append("Không tìm thấy mã đơn DM trong danh sách gốc")
+    for g in groups:
+        if not g.domains:
+            errors.append(f"{g.order_id}: không đọc được domain nào")
+        if g.provider == "UNKNOWN":
+            errors.append(f"{g.order_id}: chưa nhận diện được nhà cung cấp")
+    if len({g.provider for g in groups}) > 1:
+        errors.append("Danh sách gốc có nhiều nhà cung cấp — tách riêng từng NCC")
+    owners = {}
+    for g in groups:
+        for item in g.domains:
+            owners.setdefault(item.domain, []).append(g.order_id)
+    errors += [f"Domain trùng: {k} ({', '.join(v)})" for k, v in owners.items() if len(v) > 1]
+    if sum(map(len, owners.values())) > MAX_CART_DOMAINS:
+        errors.append(f"Tối đa {MAX_CART_DOMAINS} domain mỗi lượt")
+    return groups, errors
 
-    if not blocks:
-        unit = "VNĐ" if is_vnd else "USD"
-        thr = format_vnd(threshold) if is_vnd else f"{threshold:g}$"
-        return f"Không có domain lệch giá > {thr} ({unit})."
+PRICE_LABELS = {
+    "NAMECHEAP": r"domain registration|sale price",
+    "DYNADOT": r"registration|domain registration|register price",
+    "GODADDY": r"domain registration|today(?:'s)? price",
+    "SPACESHIP": r"registration|domain price",
+    "SAV": r"registration", "REGERY": r"registration|domain price",
+    "HOSTHONGKONG": r"registration|domain registration",
+}
+SUMMARY_LABELS = [
+    ("subtotal", r"sub\s*total|tạm tính"),
+    ("total", r"grand\s*total|order\s*total|total\s+due(?:\s+today)?|amount\s+due|estimated\s+total|total(?:\s+price)?|tổng(?:\s+cộng|\s+thanh toán)?"),
+    ("tax", r"tax(?:es)?\s*(?:&|and)\s*fees|tax(?:es)?|vat|fees|thuế(?:\s*&\s*phí)?"),
+    ("discount", r"discount|coupon(?:\s+discount)?|promo(?:tional)?\s+discount|giảm giá"),
+]
+SKIP_LINE = re.compile(r"^(?:renews?\b|renewal\b|regular price\b|list price\b|original price\b|was\b|you save\b|savings\b|\d+\s*(?:years?|yrs?|months?|năm)\b|(?:duration|quantity|qty|period|term)\b)", re.I)
+def _labeled(line, pattern):
+    m = re.match(r"^(?:" + pattern + r")(?=\s|:|$)\s*:?\s*", line, re.I)
+    return line[m.end():].strip() if m else None
 
-    lines: List[str] = ["Chênh lệch giá", ""]
-    for blk in blocks:
-        lines.extend(blk)
-        lines.append("")
-    lines.append("nhờ TT, TP kiểm tra và duyệt mua giúp em")
-    return "\n".join(lines).strip()
-
-def parse_fee(value) -> float:
-    """Đọc ô fee người dùng nhập ('1.5', '1,5', '$2'...). Rỗng/sai → 0."""
-    if value is None or str(value).strip() == "":
-        return 0.0
-    try:
-        v, _ = parse_price(str(value))
-        return max(float(v), 0.0)
-    except Exception:  # noqa: BLE001
-        return 0.0
-
-def build_cart(cart_text: str, groups: List[OrderGroup], fee=0.0) -> CartData:
-    """parse_cart + gắn fee nhập tay nếu nhà cung cấp là Regery."""
-    cart = parse_cart(cart_text)
-    prov = cart.provider
-    if prov == "UNKNOWN" and groups:
-        prov = groups[0].provider
-    if prov == "REGERY":
-        cart.provider = "REGERY"
-        cart.extra_fee = parse_fee(fee)
+def parse_cart(text, expected_provider="UNKNOWN", default_currency="USD"):
+    lines = [s.strip().replace("**", "").replace("\u00a0", " ") for s in text.splitlines() if s.strip()]
+    brands = set()
+    for line in lines:
+        stripped = re.sub(r"\b[\w-]+(?:\.[\w-]+)+\b", "", line)
+        for m in re.finditer(r"(?<![\w.-])(" + PROVIDER_RE + r")(?![\w.-])", stripped, re.I):
+            brands.add(_prov(m[1]))
+    provider = sorted(brands)[0] if len(brands) == 1 else expected_provider
+    cart = CartData(provider)
+    if len(brands) > 1:
+        cart.errors.append("Cart có dấu hiệu của nhiều nhà cung cấp")
+    if brands and expected_provider != "UNKNOWN" and brands != {expected_provider}:
+        cart.errors.append("Nhà cung cấp Cart không khớp danh sách gốc")
+    if not brands:
+        cart.warnings.append("Cart không có tên NCC; dùng NCC từ danh sách gốc, cần xác nhận")
+    if provider == "UNKNOWN":
+        cart.errors.append("Không nhận diện được nhà cung cấp Cart")
+    current, candidates, all_amounts, totals, records, pending = None, [], [], {}, [], None
+    def finish():
+        nonlocal current, candidates
+        if current:
+            labeled = [r for r in candidates if r[0] == "price"]
+            chosen = labeled + [r for r in candidates if r[0] == "bare"]
+            icanns = [r for r in candidates if r[0] == "icann"]
+            if len(chosen) != 1:
+                cart.errors.append(f"{current}: {'không có' if not chosen else 'nhiều'} giá mua rõ ràng")
+            if len(icanns) > 1:
+                cart.errors.append(f"{current}: nhiều dòng ICANN")
+            records.append((current, chosen[0][1] if len(chosen) == 1 else None, icanns[0][1] if len(icanns) == 1 else None))
+        current, candidates = None, []
+    def put(kind, raw):
+        if not MONEY_RE.fullmatch(raw):
+            cart.errors.append(f"Không đọc được giá {kind}: {raw[:80]}")
+            return
+        all_amounts.append(raw)
+        if kind in ("price", "bare", "icann") and current:
+            candidates.append((kind, raw))
+        elif kind == "icann":
+            totals.setdefault("global_icann", []).append(raw)
+        else:
+            totals.setdefault(kind, []).append(raw)
+    for line in lines:
+        if pending:
+            if MONEY_RE.fullmatch(line):
+                if pending != "skip":
+                    put(pending, line)
+                pending = None
+                continue
+            if pending != "skip":
+                cart.errors.append(f"Thiếu số tiền sau nhãn {pending}")
+            pending = None
+        domain, rest = _domain_line(line)
+        if domain and (not rest or MONEY_RE.fullmatch(rest)):
+            finish()
+            current = domain
+            if rest:
+                put("bare", rest)
+            continue
+        if domain and rest:
+            cart.errors.append(f"Không đọc được dòng Cart của {domain}: {rest[:60]}")
+            continue
+        if SKIP_LINE.match(line):
+            if re.fullmatch(r"(?:renewal|renewal price|regular price|list price|original price|was|you save|savings)\s*:?", line, re.I):
+                pending = "skip"
+            continue
+        summary = next(((kind, _labeled(line, label)) for kind, label in SUMMARY_LABELS if _labeled(line, label) is not None), None)
+        if summary:
+            finish()
+            kind, raw = summary
+            if raw:
+                put(kind, raw)
+            else:
+                pending = kind
+            continue
+        raw = _labeled(line, r"icann(?:\s+fee)?")
+        if raw is not None:
+            if raw:
+                put("icann", raw)
+            else:
+                pending = "icann"
+            continue
+        raw = _labeled(line, r"price|current price|registration price|" + PRICE_LABELS.get(provider, r"registration"))
+        if current and raw is not None:
+            if raw:
+                put("price", raw)
+            else:
+                pending = "price"
+            continue
+        if current and MONEY_RE.fullmatch(line):
+            put("bare", line)
+        elif re.search(r"[$₫€£¥]|\b(?:USD|VND|VNĐ|EUR|GBP|HKD|USDT)\b", line, re.I):
+            cart.errors.append(f"Dòng giá không rõ: {line[:80]}")
+    if pending and pending != "skip":
+        cart.errors.append(f"Thiếu số tiền sau nhãn {pending}")
+    finish()
+    currencies = {_price_currency(v) for v in all_amounts} - {""}
+    if len(currencies) > 1:
+        cart.errors.append("Cart có nhiều đơn vị tiền tệ; không thể cộng trực tiếp")
+    cart.currency = sorted(currencies)[0] if len(currencies) == 1 else default_currency
+    if not currencies and all_amounts:
+        cart.warnings.append("Cart không ghi đơn vị tiền; đang dùng " + cart.currency + ", cần xác nhận")
+    def amount(raw):
+        if raw is None:
+            return ZERO
+        try:
+            return parse_price(raw, cart.currency)[0]
+        except CartInputError as e:
+            cart.errors.append(str(e))
+            return ZERO
+    for domain, raw, icann in records:
+        price, fee = amount(raw), amount(icann)
+        if price < 0 or fee < 0:
+            cart.errors.append(f"{domain}: giá hoặc ICANN âm")
+        cart.items.append(CartItem(domain, price, fee))
+    for key, raws in totals.items():
+        vals = [amount(raw) for raw in raws]
+        if key in ("total", "subtotal") and len(set(vals)) > 1:
+            cart.errors.append("Nhiều giá trị " + key + " khác nhau")
+        if key == "total":
+            cart.total = vals[0]
+        elif key == "subtotal":
+            cart.subtotal = vals[0]
+        elif key in ("tax", "global_icann"):
+            if any(v < 0 for v in vals):
+                cart.errors.append("Thuế/phí âm")
+            cart.tax_fees = (cart.tax_fees or ZERO) + sum(vals, ZERO)
+        elif key == "discount":
+            cart.discount = sum((abs(v) for v in vals), ZERO)
+    if not cart.items:
+        cart.errors.append("Không đọc được domain nào trong Cart")
+    if len(cart.items) > MAX_CART_DOMAINS:
+        cart.errors.append(f"Tối đa {MAX_CART_DOMAINS} domain trong Cart")
+    cart.errors += [f"Domain trùng trong Cart: {d}" for d, n in Counter(i.domain for i in cart.items).items() if n > 1]
     return cart
 
-PROVIDER_DISPLAY = {
-    "NAMECHEAP": "Namecheap", "GODADDY": "GoDaddy", "DYNADOT": "Dynadot", "SPACESHIP": "Spaceship",
-    "SAV": "SAV", "REGERY": "Regery", "HOSTHONGKONG": "HostHongKong",
-}
+def _quantum(cart):
+    return D("1") if cart.currency == "VND" else D("0.01")
+def _round_money(v, q):
+    return v.quantize(q, rounding=ROUND_HALF_UP)
+def _distribute(total, weights, q):
+    if not weights:
+        return {}
+    total = _round_money(total, q)
+    sign = -1 if total < 0 else 1
+    units = int(abs(total) / q)
+    denom = sum(weights.values(), ZERO)
+    if denom <= 0:
+        weights = {d: D(1) for d in weights}
+        denom = D(len(weights))
+    raw = {k: D(units) * v / denom for k, v in weights.items()}
+    allocated = {k: int(v) for k, v in raw.items()}
+    left = units - sum(allocated.values())
+    for k in sorted(raw, key=lambda d: -(raw[d] - allocated[d]))[:left]:
+        allocated[k] += 1
+    return {k: D(v) * q * sign for k, v in allocated.items()}
+def calculate_prices(cart):
+    q = _quantum(cart)
+    base = {i.domain: i.price + i.icann for i in cart.items}
+    if not base or cart.errors:
+        return {}
+    nominal = sum(base.values(), ZERO)
+    expected = nominal + (cart.tax_fees or ZERO) - cart.discount
+    if cart.subtotal is not None:
+        items_sum = sum((i.price for i in cart.items), ZERO)
+        if cart.subtotal not in {nominal, nominal-cart.discount, items_sum, items_sum-cart.discount}:
+            cart.errors.append("Subtotal không khớp giá dòng/ICANN/giảm giá")
+    if cart.total is not None:
+        payable = cart.total
+        if payable != expected:
+            if cart.tax_fees is None and payable > expected and cart.subtotal == nominal:
+                cart.warnings.append("Total cao hơn subtotal; phân bổ phí chưa ghi nhãn, cần xác nhận")
+            else:
+                cart.errors.append(f"Total không khớp chi tiết ({payable} so với {expected}); kiểm tra coupon/phụ phí")
+    else:
+        payable = expected
+        cart.warnings.append("Cart không có Grand Total; tính từ giá dòng và phí/giảm giá đã đọc")
+    if payable < 0:
+        cart.errors.append("Tổng tiền âm")
+    if cart.errors:
+        return {}
+    delta = _distribute(payable - nominal, base, q)
+    fee = _distribute(cart.extra_fee, {k: D(1) for k in base}, q)
+    final = {k: _round_money(v, q) + delta[k] + fee[k] for k, v in base.items()}
+    if any(v < 0 for v in final.values()) or sum(final.values(), ZERO) != _round_money(payable + cart.extra_fee, q):
+        cart.errors.append("Không cân bằng tổng tiền sau khi phân bổ")
+        return {}
+    return final
+def build_cart(cart_text, groups, fee=0):
+    currencies = {d.currency for g in groups for d in g.domains}
+    default = next(iter(currencies)) if len(currencies) == 1 else "USD"
+    cart = parse_cart(cart_text, groups[0].provider if groups else "UNKNOWN", default)
+    if fee is not None and str(fee).strip():
+        try:
+            value, curr = parse_price(fee, "USD")
+            if value < 0 or curr != "USD":
+                raise CartInputError("Fee Regery phải là USD không âm")
+            if value and (cart.provider != "REGERY" or cart.currency != "USD"):
+                raise CartInputError("Fee nhập tay chỉ áp dụng Regery (USD)")
+            cart.extra_fee = value
+        except CartInputError as e:
+            cart.errors.append(str(e))
+    cart.final_prices = calculate_prices(cart)
+    return cart
 
-def output_banned_block(result: Dict) -> str:
-    """Domain cấm đang nằm trong giỏ → không xuất lệnh đề xuất, yêu cầu xóa khỏi giỏ."""
-    lines = ["XÓA DOMAIN CẤM KHỎI GIỎ HÀNG"]
-    lines += [f"* {d}" for d in result.get("banned_block", [])]
-    return "\n".join(lines)
+def cart_rule_snapshot():
+    get_config()
+    with _cfg_lock:
+        if not _cfg.get("verified") or time.monotonic() - _cfg["ts"] >= CFG_TTL:
+            return None
+        return _cfg["rules"], _cfg["blocks"], _cfg["kw"] or {}
+def is_banned_via_mongo(domain, provider, snapshot):
+    if snapshot is None:
+        return False
+    rules, blocks, kw = snapshot
+    reg = PROVIDER_DISPLAY.get(provider)
+    if reg not in rules:
+        return False
+    full, last = get_tld_parts(domain)
+    return bool(_rule_hit(domain, full, last, rules[reg]) or reg in blocks.get(domain, ()) or _banned_keyword_hit(domain, full, kw.get(reg)))
+def step1_banned(groups, snapshot):
+    return list(dict.fromkeys(d.domain for g in groups for d in g.domains if is_banned_via_mongo(d.domain, g.provider, snapshot)))
+def format_vnd(value):
+    return f"{value:,.0f}".replace(",", ".")
+def format_usd_unit(value):
+    return f"{value:.2f}".replace(".", ",")
+def clean_group_name(name):
+    # Keep hyphens inside SEO/team names.
+    return name.strip()
+def prices_for_compare(a, ca, b, cb, report=False):
+    if ca == cb == "USD":
+        return a, b, "USD", PRICE_DIFF_REPORT_USD if report else PRICE_DIFF_USD
+    return (a if ca == "VND" else a*USD_TO_VND, b if cb == "VND" else b*USD_TO_VND, "VND", PRICE_DIFF_REPORT_VND if report else PRICE_DIFF_VND)
+def _fmt(v, unit):
+    return format_vnd(v) if unit == "VND" else f"{v:.2f}"
+def compare(groups, cart, errors, snapshot, ignored=()):
+    original = {d.domain: d for g in groups for d in g.domains}
+    cart_names = list(dict.fromkeys(i.domain for i in cart.items))
+    cart_set = set(cart_names)
+    matched = [d for d in original if d in cart_set]
+    missing = [d for d in original if d not in cart_set]
+    extra = [d for d in cart_names if d not in original]
+    banned_all = list(dict.fromkeys(step1_banned(groups, snapshot) + [d for d in cart_names if is_banned_via_mongo(d, cart.provider, snapshot)]))
+    banned_cart = [d for d in banned_all if d in cart_names]
+    pending = [d for d in banned_cart if d not in ignored]
+    blocking = list(errors) + cart.errors
+    if snapshot is None:
+        blocking.append("Không xác minh được quy tắc cấm trong DB; thử lại trước khi xuất")
+    if extra:
+        blocking.append("Xóa domain lạ khỏi Cart: " + ", ".join(extra))
+    if not matched:
+        blocking.append("Không có domain nào khớp với đơn gốc")
+    price_zero, price_high, price_diff = [], [], []
+    raw_prices = {i.domain:i.price for i in cart.items}
+    for domain, p in cart.final_prices.items():
+        if p <= 0 or raw_prices[domain] <= 0:
+            price_zero.append(domain)
+        if p > (PRICE_MAX_VND if cart.currency == "VND" else PRICE_MAX_USD):
+            price_high.append(domain)
+        if domain in original:
+            it = original[domain]
+            a,b,unit,threshold = prices_for_compare(it.price,it.currency,p,cart.currency)
+            if b-a > threshold:
+                price_diff.append({"domain":domain,"orig":_fmt(a,unit),"cart":_fmt(b,unit),"unit":"VNĐ" if unit=="VND" else unit})
+    if price_zero:
+        blocking.append("Xác minh giá bằng 0 trước khi xuất: " + ", ".join(price_zero))
+    warnings = list(cart.warnings)
+    if missing:
+        warnings.append("Thiếu domain: " + ", ".join(missing))
+    if price_high:
+        warnings.append("Giá cao: " + ", ".join(price_high))
+    if price_diff:
+        warnings.append("Chênh lệch giá: " + ", ".join(x["domain"] for x in price_diff))
+    summary = dict(provider=PROVIDER_DISPLAY.get(cart.provider,cart.provider),provider_ok=not any("nhà cung cấp" in x.lower() for x in blocking) and cart.provider!="UNKNOWN",
+                   matched=matched,missing=missing,extra=extra,banned=banned_all,banned_missing=[d for d in banned_all if d in missing],
+                   banned_cart=banned_cart,banned_pending=pending,banned_ignored=bool(banned_cart and not pending),
+                   price_zero=price_zero,price_high=price_high,price_diff=price_diff,list_ok=not missing and not extra and not errors,
+                   banned_ok=snapshot is not None and not banned_all,rules_verified=snapshot is not None,warn_ok=not blocking and not warnings and not pending,
+                   errors=blocking,warnings=warnings)
+    return dict(summary=summary,groups=groups,cart=cart,matched=matched,missing=missing,banned_pending=pending)
 
-def step1_banned(groups: List[OrderGroup]) -> List[str]:
-    """Kiểm tra đuôi cấm ngay bước Lọc (theo nhà cung cấp của từng đơn)."""
-    out: List[str] = []
-    for g in groups:
+DEFAULT_TRC20_WALLET = "TRBfqJLUy84t6YvnPGFnju4HnRqgaigZvK"
+def clean_wallet(value):
+    wallet = re.sub(r"\s+", "", str(value or "")) or DEFAULT_TRC20_WALLET
+    alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    if len(wallet)!=34 or not wallet.startswith("T") or any(c not in alphabet for c in wallet):
+        raise CartInputError("Địa chỉ ví TRC20 không hợp lệ")
+    number = 0
+    for c in wallet:
+        number = number*58+alphabet.index(c)
+    raw = number.to_bytes((number.bit_length()+7)//8,"big")
+    if len(raw)!=25 or raw[0]!=0x41 or hashlib.sha256(hashlib.sha256(raw[:-4]).digest()).digest()[:4]!=raw[-4:]:
+        raise CartInputError("Checksum ví TRC20 không hợp lệ")
+    return wallet
+def output_command_1(result,mention,wallet):
+    cart = result["cart"]
+    groups = OrderedDict()
+    for g in result["groups"]:
         for d in g.domains:
-            if d.domain not in out and is_banned_via_mongo(d.domain, g.provider):
-                out.append(d.domain)
-    return out
-
-HISTORY_TTL_SEC = _int_env("CART_HISTORY_TTL", 3600)      # lưu lịch sử đề xuất 1 giờ
-
-def save_cart_history(user, groups, result, command, output, ds_import):
-    """Lưu đề xuất + DS import (Mongo tự xóa sau HISTORY_TTL_SEC giây). Lỗi DB chỉ log, không ảnh hưởng thao tác."""
-    db = get_db()
-    if db is None or not user:
-        return
+            if d.domain in result["matched"]:
+                groups.setdefault(clean_group_name(g.group_name) or g.order_id,[]).append(d.domain)
+    lines = [f"{mention} cần thanh toán domain cho SEO:",f"* Nhà cung cấp: {result['summary']['provider']}",""]
+    for name,domains in groups.items():
+        lines += [name,"Domain:"]
+        for domain in domains:
+            price = cart.final_prices[domain]
+            lines.append(f"* {domain} – {format_vnd(price)} VNĐ" if cart.currency=="VND" else f"* {domain} – {format_usd_unit(price)} USD")
+        lines.append("")
+    total = sum((cart.final_prices[d] for d in result["matched"]),ZERO)
+    lines.append("Tổng số tiền thanh toán: "+(f"{format_vnd(total)} VNĐ" if cart.currency=="VND" else "$"+f"{total:.2f}"))
+    if cart.provider=="HOSTHONGKONG":
+        lines += ["TRC20",clean_wallet(wallet)]
+    return "\n".join(lines)
+def output_command_2(result):
+    cart=result["cart"]
+    lines=[result["summary"]["provider"]]
+    for g in result["groups"]:
+        valid=[d.domain for d in g.domains if d.domain in result["matched"]]
+        missing=[d.domain for d in g.domains if d.domain in result["missing"]]
+        lines.append(f"{g.order_id} - {g.group_name}")
+        if missing:
+            lines.append(("THIẾU" if valid else "THIẾU TẤT CẢ")+f" ({', '.join(missing)})")
+        lines.extend(f"{d} - {_fmt(cart.final_prices[d],cart.currency)}" for d in valid)
+        lines.append("")
+    return "\n".join(lines).strip()
+def output_lech_gia(result):
+    cart=result["cart"]
+    blocks=[]
+    for g in result["groups"]:
+        rows=[]
+        for d in g.domains:
+            if d.domain not in cart.final_prices:
+                continue
+            a,b,unit,threshold=prices_for_compare(d.price,d.currency,cart.final_prices[d.domain],cart.currency,True)
+            if b-a>threshold:
+                label="VNĐ" if unit=="VND" else unit
+                rows.append(f"{d.domain} – Giá đề xuất của SEO: {_fmt(a,unit)} -> Giá thực tế: {_fmt(b,unit)} {label}")
+        if rows:
+            blocks.append("\n".join([clean_group_name(g.group_name) or "SEO",f"Mã đơn: {g.order_id}",*rows]))
+    return "Chênh lệch giá\n\n"+"\n\n".join(blocks)+"\n\nnhờ TT, TP kiểm tra và duyệt mua giúp em" if blocks else "Không có domain lệch giá > 20 USD / 460.000 VNĐ."
+HISTORY_TTL_SEC=max(60,min(_int_env("CART_HISTORY_TTL",3600),30*86400))
+def save_cart_history(user,result,output,ds_import):
     try:
-        order_ids = list(OrderedDict.fromkeys(g.order_id for g in groups))
-        domains = list(OrderedDict.fromkeys(d.domain for g in groups for d in g.domains))
-        seo = list(OrderedDict.fromkeys(clean_group_name(g.group_name) or g.group_name for g in groups))
-        sig = f"{result['provider']}|{','.join(sorted(order_ids))}|{','.join(sorted(domains))}"
-        key = hashlib.sha1(sig.encode("utf-8")).hexdigest()
-        now = _now()
-        fields = {
-            "provider": PROVIDER_DISPLAY.get(result["provider"], result["provider"]),
-            "order_ids": order_ids, "domains": domains, "seo": seo,
-            "ds_import": ds_import or "",
-            "created_at": now, "expires_at": now + timedelta(seconds=HISTORY_TTL_SEC),
-        }
-        update = {"$set": fields}
-        if command == "1":
-            fields["output"] = output
-        else:
-            update["$setOnInsert"] = {"output": ""}
-        db.cart_history.update_one({"user": user, "key": key}, update, upsert=True)
-    except Exception:  # noqa: BLE001
+        db=get_db()
+        if db is None or not user:
+            return False
+        groups=result["groups"]
+        key=hashlib.sha256((output+"\0"+ds_import).encode()).hexdigest()
+        now=_now()
+        fields=dict(provider=result["summary"]["provider"],order_ids=list(dict.fromkeys(g.order_id for g in groups)),
+                    domains=list(dict.fromkeys(d.domain for g in groups for d in g.domains)),seo=list(dict.fromkeys(clean_group_name(g.group_name) for g in groups)),
+                    output=output,ds_import=ds_import,created_at=now,expires_at=now+timedelta(seconds=HISTORY_TTL_SEC),
+                    ignored_banned=result["summary"]["banned_cart"] if result["summary"]["banned_ignored"] else [])
+        db.cart_history.update_one({"user":user,"key":key},{"$set":fields},upsert=True)
+        return True
+    except Exception:
         log.exception("Không lưu được lịch sử cart checker")
-
-def process(
-    original_text: str, cart_text: str, command: str, mention: str = "@Pii_S8_003", fee=0.0, wallet: str = "",
-    ignore_banned: bool = False,
-) -> str:
-    groups = parse_original_list(original_text)
-    if command == "step1":
-        return output_step1(groups) if groups else "Thiếu dữ liệu để xử lý."
-
-    cart = build_cart(cart_text, groups, fee)
-    if not groups or not cart.items:
-        return "Thiếu dữ liệu để xử lý."
-
-    result = compare(groups, cart, ignore_banned)
-
-    if command in ("1", "2") and result["banned_block"]:
-        return output_banned_block(result)
-    if command == "step2":
-        return output_step2_text(result)
-    if command == "1":
-        return output_command_1(result, mention, wallet)
-    if command == "2":
-        return output_command_2(result)
-    if command == "lechgia":
-        return output_lech_gia(result)
-
-    return ""
-
-def result_summary(original_text: str, cart_text: str, fee=0.0, ignore_banned: bool = False) -> Optional[Dict]:
-    groups = parse_original_list(original_text)
-    cart = build_cart(cart_text, groups, fee)
-    if not groups or not cart.items:
-        return None
-    r = compare(groups, cart, ignore_banned)
-    display = {
-        "NAMECHEAP": "Namecheap",
-        "GODADDY": "GoDaddy",
-        "DYNADOT": "Dynadot",
-        "SPACESHIP": "Spaceship",
-        "SAV": "SAV",
-        "REGERY": "Regery",
-        "HOSTHONGKONG": "HostHongKong",
-    }.get(r["provider"], r["provider"])
-
-    price_diff_fmt = []
-    for d, orig_p, cart_p in r.get("price_diff", []):
-        if orig_p >= 1000 or cart_p >= 1000:
-            price_diff_fmt.append(
-                {
-                    "domain": d,
-                    "orig": format_vnd(orig_p),
-                    "cart": format_vnd(cart_p),
-                    "unit": "VNĐ",
-                }
-            )
+        return False
+def _check_text(s):
+    lines=["Nhà cung cấp: "+s["provider"],f"Khớp: {len(s['matched'])} | Thiếu: {len(s['missing'])} | Thừa: {len(s['extra'])}"]
+    if s["banned"]:
+        lines.append("Domain cấm: "+", ".join(s["banned"]))
+        if s["banned_ignored"]:
+            lines.append("Đã xác nhận bỏ qua các domain cấm đang trong Cart")
+    lines += ["LỖI: "+x for x in s["errors"]]
+    lines += ["CẢNH BÁO: "+x for x in s["warnings"]]
+    return "\n".join(lines)
+def cart_operation(original,cart_text,command,mention,fee,wallet,ignored,confirmation,snapshot):
+    groups,errors=parse_original_list(original)
+    if command=="step1":
+        banned=step1_banned(groups,snapshot)
+        if snapshot is None:
+            errors.append("Không xác minh được quy tắc cấm từ DB")
+        domains=list(dict.fromkeys(d.domain for g in groups for d in g.domains if d.domain not in banned))
+        provider=groups[0].provider if groups else "UNKNOWN"
+        return dict(result="\n".join(domains) if not errors else "\n".join(errors),domains=domains if not errors else [],banned=banned,
+                    provider=provider,provider_display=PROVIDER_DISPLAY.get(provider,provider),errors=errors,rules_verified=snapshot is not None,
+                    stats={"orders":len(groups),"domains":sum(len(g.domains) for g in groups),"errors":len(errors)},blocked=bool(errors))
+    cart=build_cart(cart_text,groups,fee)
+    result=compare(groups,cart,errors,snapshot,ignored)
+    s=result["summary"]
+    response=dict(summary=s,result=_check_text(s),ds_import=None,blocked=False)
+    if command=="step2":
+        return response
+    if command=="lechgia":
+        if s["errors"]:
+            response["blocked"]=True
         else:
-            price_diff_fmt.append(
-                {
-                    "domain": d,
-                    "orig": f"{orig_p:g}",
-                    "cart": f"{cart_p:g}",
-                    "unit": "USD",
-                }
-            )
+            response["result"]=output_lech_gia(result)
+        return response
+    if s["errors"] or result["banned_pending"]:
+        response["blocked"]=True
+        if result["banned_pending"]:
+            response["result"]+="\nXÓA DOMAIN CẤM KHỎI GIỎ HÀNG: "+", ".join(result["banned_pending"])
+        return response
+    sig=hashlib.sha256(repr((original,cart_text,mention,fee,wallet,sorted(ignored),cart.final_prices,s["warnings"])).encode()).hexdigest()
+    if s["warnings"] and confirmation!=sig:
+        response.update(blocked=True,confirmation_required=True,confirmation_token=sig)
+        return response
+    try:
+        proposal=output_command_1(result,mention,wallet)
+    except CartInputError as e:
+        s["errors"].append(str(e))
+        response.update(blocked=True,result=_check_text(s))
+        return response
+    imported=output_command_2(result)
+    response.update(result=proposal if command=="1" else imported,ds_import=imported)
+    return response,result,proposal
 
-    return {
-        "provider": display,
-        "matched": r["matched"],
-        "missing": r["missing"],
-        "extra": r["extra"],
-        "banned": r["banned_all"],
-        "banned_missing": r["banned_missing"],
-        "banned_cart": r["banned_cart"],
-        "banned_ignored": r["banned_ignored"],
-        "price_zero": r.get("price_zero", []),
-        "price_high": r.get("price_high", []),
-        "price_diff": price_diff_fmt,
-        "list_ok": not r["missing"] and not r["extra"],
-        "banned_ok": not r["banned_all"],
-        "warn_ok": not (
-            r.get("price_zero")
-            or r.get("price_high")
-            or r.get("price_diff")
-            or r.get("extra")
-        ),
-    }
 
 # We will define the HTML string for the cart checker, without the "Banned TLD" modal.
 CART_HTML_PAGE = r"""<!DOCTYPE html>
@@ -6618,7 +6375,7 @@ CART_HTML_PAGE = r"""<!DOCTYPE html>
   <header>
     <div style="display:flex; align-items:center; gap: 10px;">
         <a href="/" style="text-decoration:none; color:inherit;"><h1>Domain Cart Checker</h1></a>
-        <span class="badge">Web Edition v5</span>
+        <span class="badge">Web Edition v6 · Cart 2.0</span>
     </div>
   </header>
 
@@ -6636,8 +6393,11 @@ CART_HTML_PAGE = r"""<!DOCTYPE html>
       <input type="text" id="walletInput" placeholder="Địa chỉ ví TRC20" autocomplete="off" spellcheck="false"
              value="TRBfqJLUy84t6YvnPGFnju4HnRqgaigZvK" title="Tự lưu, giữ nguyên cho tới khi bạn đổi" />
       <button class="btn btn-violet" data-cmd="step1">🔍 Lọc</button>
+      <button class="btn btn-slate" data-cmd="step2">Đối soát</button>
       <button class="btn btn-green" data-cmd="1">💡 Đề xuất</button>
-      <button class="btn btn-slate" id="btnHistory" title="Xem lại các đơn đã đề xuất trong 1 giờ qua">🕘 Lịch sử</button>
+      <button class="btn btn-slate" data-cmd="2">DS import</button>
+      <button class="btn btn-slate" data-cmd="lechgia">Lệch giá</button>
+      <button class="btn btn-slate" id="btnHistory" title="Xem lại các đơn đã đề xuất còn hiệu lực">🕘 Lịch sử</button>
       <button class="btn btn-red" id="btnClear">🗑️ Xóa tất cả</button>
     </div>
   </aside>
@@ -6698,7 +6458,7 @@ CART_HTML_PAGE = r"""<!DOCTYPE html>
 <div class="modal-back" id="historyModal">
   <div class="modal" role="dialog" aria-modal="true" aria-label="Lịch sử đề xuất">
     <div class="modal-head">
-      <h3>🕘 Lịch sử (1 giờ qua)</h3>
+      <h3>🕘 Lịch sử đề xuất</h3>
       <input type="text" id="hSearch" placeholder="Tìm domain hoặc mã đơn (DM-…)" autocomplete="off" spellcheck="false" />
       <button class="modal-x" id="hClose" title="Đóng">✕</button>
     </div>
@@ -6709,6 +6469,7 @@ CART_HTML_PAGE = r"""<!DOCTYPE html>
 <div class="toast" id="toast"></div>
 
 <script>
+const CART_CSRF = {{ csrf_token|tojson }};
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 
@@ -6720,7 +6481,7 @@ function toast(msg) {
 }
 
 function isRegery() {
-  return /regery/i.test($("#cart").value) || /^\s*regery\b/im.test($("#original").value);
+  return /regery/i.test($("#cart").value) || /^\s*(?:\*\*)?regery\b/im.test($("#original").value);
 }
 function syncFeeBox() {
   const show = isRegery();
@@ -6733,9 +6494,8 @@ function getFee() {
   return isRegery() ? ($("#regeryFee").value || "").trim() : "";
 }
 
-let ignoreBanned = false;   // bấm "Bỏ qua" → vẫn mua domain cấm trong giỏ
-$("#cart").addEventListener("input", () => { ignoreBanned = false; });
-$("#original").addEventListener("input", () => { ignoreBanned = false; });
+let ignoreBanned = [];
+let requestId = 0, busy = false;
 
 const DEFAULT_WALLET = "TRBfqJLUy84t6YvnPGFnju4HnRqgaigZvK";
 const WALLET_KEY = "cart_checker_trc20_wallet";
@@ -6791,7 +6551,7 @@ function escapeHtml(s) {
   return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
 }
 function escapeAttr(s) {
-  return String(s).replace(/"/g, "&quot;");
+  return escapeHtml(s).replace(/"/g, "&quot;");
 }
 
 function bindChips(root) {
@@ -6832,7 +6592,7 @@ function renderSummary(s) {
     resetCheckPanel();
     return;
   }
-  setInlineIcon("provValue", "provIcon", s.provider || "—", "✔", "ok");
+  setInlineIcon("provValue", "provIcon", s.provider || "—", s.provider_ok ? "✔" : "✘", s.provider_ok ? "ok" : "err");
   const bmSet = new Set(s.banned_missing || []);
 
   if (s.list_ok) {
@@ -6868,11 +6628,13 @@ function renderSummary(s) {
     }
   }
 
-  if (s.banned_ok) {
+  if (s.rules_verified === false) {
+    setInlineIcon("bannedValue","bannedIcon","Chưa xác minh DB","✘","err");
+  } else if (s.banned_ok) {
     setInlineIcon("bannedValue", "bannedIcon", "Không có", "✔", "ok");
   } else {
     const inCart = new Set(s.banned_cart || []);
-    const blocking = inCart.size > 0 && !s.banned_ignored;
+    const blocking = (s.banned_pending || []).length > 0;
     const cls = d => (s.banned_ignored || !inCart.has(d)) ? "yellow" : "";
     let bh = `<span style="margin-right:4px">Phát hiện:</span>${chipHtml(s.banned, cls)}`;
     if (blocking) {
@@ -6884,7 +6646,11 @@ function renderSummary(s) {
     $("#bannedValue").innerHTML = bh;
     bindChips($("#bannedValue"));
     const btnIgn = $("#btnIgnoreBanned");
-    if (btnIgn) btnIgn.addEventListener("click", () => { ignoreBanned = true; run("1"); });
+    if (btnIgn) btnIgn.addEventListener("click", () => {
+      if (confirm("Bỏ qua các domain cấm đang hiển thị? Chỉ xác nhận kiểm tra, chưa xuất đề xuất.")) {
+        ignoreBanned = [...new Set([...ignoreBanned, ...(s.banned_pending || [])])]; run("step2");
+      }
+    });
   }
 
   const msgs = [];
@@ -6910,6 +6676,9 @@ function renderSummary(s) {
     );
   }
 
+  for (const x of (s.errors || [])) { msgs.push("LỖI: " + x); }
+  for (const x of (s.warnings || [])) { msgs.push(x); }
+  if (msgs.length && !parts.length) parts.push("Kiểm tra chi tiết bên dưới");
   if (parts.length) {
     $("#warnValue").innerHTML = parts.join(`<span style="margin:0 6px">|</span>`) + ` <span class="icon warn" id="warnIcon">⚠</span>`;
     bindChips($("#warnValue"));
@@ -6920,10 +6689,13 @@ function renderSummary(s) {
   }
 }
 
-function renderStep1(providerName, banned) {
+function renderStep1(providerName, banned, errors, stats, verified) {
   resetCheckPanel();
-  setInlineIcon("provValue", "provIcon", providerName || "—", "✔", "ok");
-  if (banned && banned.length) {
+  setInlineIcon("provValue", "provIcon", providerName || "—", errors.length ? "✘" : "✔", errors.length ? "err" : "ok");
+  setInlineIcon("listValue","listIcon", (stats.orders || 0)+" đơn · "+(stats.domains || 0)+" domain", errors.length?"✘":"✔",errors.length?"err":"ok");
+  if (errors.length) { setInlineIcon("warnValue","warnIcon",errors.length+" lỗi","✘","err"); $("#warnLine").textContent=errors.join(" • "); }
+  if (!verified) { setInlineIcon("bannedValue","bannedIcon","Chưa xác minh DB","✘","err"); }
+  else if (banned && banned.length) {
     $("#bannedValue").innerHTML = `<span style="margin-right:4px">Phát hiện:</span>${chipHtml(banned)} <span class="icon err" id="bannedIcon">✘</span>`;
     bindChips($("#bannedValue"));
     toast("Phát hiện " + banned.length + " domain cấm");
@@ -6952,74 +6724,76 @@ function updateBeastButton(provider, domains) {
   }
 }
 
+function setBusy(value) {
+  busy = value;
+  $$("[data-cmd]").forEach(b => b.disabled = value);
+  $("#btnCopy").disabled = value;
+  $("#btnBeast").disabled = value;
+}
+function invalidate(resetOverride=true) {
+  requestId++;
+  setBusy(false);
+  if (resetOverride) ignoreBanned = [];
+  $("#result").value = "";
+  resetCheckPanel();
+  updateBeastButton("", []);
+  $("#status").textContent = "Dữ liệu đã thay đổi · cần đối soát lại";
+}
+for (const id of ["original","cart","regeryFee","customMention","walletInput"]) {
+  $( "#"+id ).addEventListener("input", () => invalidate());
+}
+$("#mentionSelect").addEventListener("change", () => invalidate());
 async function run(cmd) {
-  const original = $("#original").value.trim();
-  const cart = $("#cart").value.trim();
-
-  if (cmd === "step1") {
-    if (!original) {
-      toast("Vui lòng dán Danh sách gốc");
-      return;
-    }
-  } else if (!original || !cart) {
-    toast("Vui lòng dán cả Danh sách gốc và Cart");
-    return;
-  }
-
+  if (busy) return;
+  const original = $("#original").value.trim(), cart = $("#cart").value.trim();
+  if (!original || (cmd !== "step1" && !cart)) { toast("Vui lòng dán dữ liệu cần xử lý"); return; }
+  const id = ++requestId;
+  const payload = {original, cart, command:cmd, mention:getMention(), fee:getFee(),
+                   wallet:getWallet(), ignore_banned:[...ignoreBanned]};
+  setBusy(true);
+  resetCheckPanel();
+  if (cmd === "step1") updateBeastButton("", []);
+  $("#result").value = "";
   $("#status").textContent = "Đang xử lý…";
   try {
-    const res = await fetch("/api/cart-checker/run", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        original,
-        cart,
-        command: cmd,
-        mention: getMention(),
-        fee: getFee(),
-        wallet: getWallet(),
-        ignore_banned: ignoreBanned,
-      }),
-    });
-    const data = await res.json();
-    if (data.error) {
-      toast(data.error);
-      $("#status").textContent = "Lỗi xử lý";
-      return;
+    const send = async () => {
+      const res = await fetch("/api/cart-checker/run", {
+        method:"POST", headers:{"Content-Type":"application/json","X-CSRF-Token":CART_CSRF},
+        body:JSON.stringify(payload)
+      });
+      const data = await res.json();
+      if (!res.ok || data.error) throw new Error(data.error || "Lỗi xử lý");
+      return data;
+    };
+    let data = await send();
+    if (id !== requestId) return;
+    if (data.confirmation_required) {
+      if (confirm("Cần xác nhận trước khi xuất:\n" + (data.summary.warnings || []).join("\n"))) {
+        payload.confirmation = data.confirmation_token;
+        data = await send();
+        if (id !== requestId) return;
+      }
     }
     $("#result").value = data.result || "";
     if (data.summary) renderSummary(data.summary);
-    else if (cmd === "step1") renderStep1(data.provider_display, data.banned || []);
-
-    if (cmd === "step1") {
+    else if (cmd === "step1") {
+      renderStep1(data.provider_display,data.banned||[],data.errors||[],data.stats||{},data.rules_verified);
       updateBeastButton(data.provider || "", data.domains || []);
     }
-
+    if (data.blocked) { $("#status").textContent = "Chưa xuất lệnh · kiểm tra lỗi/cảnh báo"; return; }
     if ((cmd === "1" || cmd === "2") && data.ds_import) {
       try {
-        const payload = { text: data.ds_import, ts: Date.now() };
-        localStorage.setItem("s8_smart_note_import_fill", JSON.stringify(payload));
-        window.dispatchEvent(
-          new CustomEvent("s8-fill-import", { detail: payload })
-        );
-        toast("Đã gửi DS import vào Smart Note (IMPORT)");
-      } catch (err) {
-        console.warn("Fill Smart Note failed", err);
-      }
+        const payload = {text:data.ds_import,ts:Date.now()};
+        localStorage.setItem("s8_smart_note_import_fill",JSON.stringify(payload));
+        window.dispatchEvent(new CustomEvent("s8-fill-import",{detail:payload}));
+        toast("Đã đặt DS import vào hàng chờ Smart Note · kiểm tra tab IMPORT");
+      } catch (err) { toast("Không chuyển được DS import · hãy copy thủ công"); }
     }
-
-    const labels = {
-      step1: "Đã lọc domain (Bước 1)",
-      step2: "Đã đối soát xong",
-      "1": "Đã xử lý · Lệnh 1 (Đề xuất)",
-      "2": "Đã xử lý · Lệnh 2 (DS import)",
-      lechgia: "Đã lọc domain lệch giá (>20$ / 460k)",
-    };
-    $("#status").textContent = labels[cmd] || "Xong";
-  } catch (e) {
-    toast("Lỗi kết nối server");
-    $("#status").textContent = "Lỗi kết nối";
-  }
+    const labels={step1:"Đã lọc domain",step2:"Đã đối soát", "1":"Đã xuất đề xuất","2":"Đã xuất DS import",lechgia:"Đã lọc domain lệch giá"};
+    $("#status").textContent = (labels[cmd] || "Xong") + (data.history_saved === false ? " · chưa lưu được lịch sử" : "");
+  } catch(e) {
+    if(id===requestId){toast(e.message || "Lỗi kết nối server");$("#status").textContent="Lỗi xử lý";}
+  } finally { if(id===requestId) setBusy(false); }
 }
 
 $$("[data-cmd]").forEach(btn => {
@@ -7027,7 +6801,7 @@ $$("[data-cmd]").forEach(btn => {
 });
 
 function clearAll() {
-  ignoreBanned = false;
+  invalidate();
   $("#original").value = "";
   $("#cart").value = "";
   $("#result").value = "";
@@ -7057,21 +6831,23 @@ $("#btnCopy").addEventListener("click", async () => {
 });
 
 $("#btnBeast").addEventListener("click", () => {
-  if (!lastFilteredDomains.length) {
+  if (busy || !lastFilteredDomains.length) {
     toast("Chưa có domain để mở Beast Mode");
     return;
   }
   const p = (lastProvider || "").toUpperCase();
   if (p === "SAV") {
     const domains = lastFilteredDomains.slice();
+    const launchId = requestId;
     const total = domains.length;
     let opened = 0;
     let blocked = 0;
 
     function openOne(idx) {
+      if (launchId !== requestId) return;
       if (idx >= total) {
         if (blocked > 0) {
-          toast("SAV: mở " + opened + "/" + total + " tab · " + blocked + " bị chặn — cho phép popup cho localhost");
+          toast("SAV: mở " + opened + "/" + total + " tab · " + blocked + " bị chặn — cho phép popup cho trang này");
         } else {
           toast("Đã mở SAV · " + opened + " tab (mỗi domain 1 tab)");
         }
@@ -7159,7 +6935,7 @@ async function openHistory() {
   $("#hSearch").value = "";
   $("#hList").textContent = "Đang tải…";
   try {
-    const res = await fetch("/api/cart-checker/history", { cache: "no-store" });
+    const res = await fetch("/api/cart-checker/history", {cache:"no-store",headers:{"X-CSRF-Token":CART_CSRF}});
     const data = await res.json();
     if (!res.ok || data.error) { $("#hList").textContent = data.error || "Không tải được lịch sử"; return; }
     historyItems = data.items || [];
@@ -7196,7 +6972,7 @@ document.addEventListener("keydown", (e) => {
     }
     return;
   }
-  if (isTyping()) return;
+  if (isTyping() || busy || e.repeat || e.ctrlKey || e.altKey || e.metaKey) return;
   if (e.key === "1") { e.preventDefault(); run("1"); }
   if (e.key === "2") { e.preventDefault(); run("2"); }
 });
@@ -7209,63 +6985,72 @@ document.addEventListener("keydown", (e) => {
 @app.route("/cart-checker")
 @login_required
 def cart_checker():
-    return render_template_string(CART_HTML_PAGE)
+    if not session.get("csrf"):
+        session["csrf"] = secrets.token_hex(32)
+    return render_template_string(CART_HTML_PAGE, csrf_token=session["csrf"], history_ttl=HISTORY_TTL_SEC)
+
+cart_limiter = RateLimiter()
+
+def cart_guard(view):
+    @wraps(view)
+    def wrapper(*args, **kwargs):
+        user = session.get("user")
+        if not user or not auth_ready() or not session_valid():
+            return jsonify(error="Phiên hết hạn, hãy đăng nhập lại"), 401
+        if not _csrf_ok(request.headers.get("X-CSRF-Token")):
+            return jsonify(error="Phiên không hợp lệ, hãy tải lại trang"), 403
+        with cart_limiter._lock:
+            now = time.monotonic()
+            if len(cart_limiter._prune(user, 60, now)) >= 60:
+                return jsonify(error="Thao tác quá nhanh, thử lại sau"), 429
+            cart_limiter._hits.setdefault(user, []).append(now)
+        return view(*args, **kwargs)
+    return wrapper
 
 @app.route("/api/cart-checker/run", methods=["POST"])
-@login_required
+@cart_guard
 def api_cart_checker_run():
-    data = request.get_json(silent=True) or {}
-    original = str(data.get("original") or "")
-    cart = str(data.get("cart") or "")
-    command = str(data.get("command") or "")
-    mention = str(data.get("mention") or "@Pii_S8_003")
-    fee = data.get("fee")
-    wallet = clean_wallet(data.get("wallet"))
-    ignore_banned = bool(data.get("ignore_banned"))
-
+    data = _json_body()
+    if data is None:
+        return jsonify(error="Dữ liệu JSON không hợp lệ"), 400
+    for key in ("original", "cart", "command", "mention", "wallet", "confirmation"):
+        if key in data and not isinstance(data[key], str):
+            return jsonify(error="Sai kiểu dữ liệu: " + key), 400
+    original, cart = data.get("original", ""), data.get("cart", "")
+    command = data.get("command", "")
+    mention = data.get("mention") or "@Pii_S8_003"
     if command not in ("step1", "step2", "1", "2", "lechgia"):
         return jsonify(error="Lệnh không hợp lệ"), 400
+    if not original.strip() or (command != "step1" and not cart.strip()):
+        return jsonify(error="Thiếu dữ liệu để xử lý"), 400
+    if len(original) > 150000 or len(cart) > 200000:
+        return jsonify(error="Dữ liệu quá dài; chia thành nhiều lượt"), 400
+    if not re.fullmatch(r"@[A-Za-z0-9_]{1,64}", mention):
+        return jsonify(error="Mention không hợp lệ"), 400
+    ignored = data.get("ignore_banned", [])
+    if not isinstance(ignored, list) or len(ignored)>MAX_CART_DOMAINS or any(not isinstance(x,str) or clean_domain(x)!=x for x in ignored):
+        return jsonify(error="Danh sách bỏ qua không hợp lệ"), 400
+    fee = data.get("fee", "")
+    if not isinstance(fee, (str, int, float)) or isinstance(fee,bool) or len(str(fee)) > 40:
+        return jsonify(error="Fee không hợp lệ"), 400
+    wallet = data.get("wallet", "")
+    if len(wallet)>100:
+        return jsonify(error="Ví không hợp lệ"), 400
     try:
-        text = process(original, cart, command, mention, fee, wallet, ignore_banned)
-        summary = None
-        provider = None
-        provider_display = None
-        domains = None
-        banned = None
-        ds_import = None
-        if command == "step1":
-            groups = parse_original_list(original)
-            if groups:
-                provider = groups[0].provider
-                provider_display = PROVIDER_DISPLAY.get(provider, provider)
-                domains = [d.domain for g in groups for d in g.domains]
-                banned = step1_banned(groups)          # kiểm tra đuôi cấm ngay ở bước Lọc
-        else:
-            summary = result_summary(original, cart, fee, ignore_banned)
-            if command in ("1", "2"):
-                groups = parse_original_list(original)
-                cart_obj = build_cart(cart, groups, fee)
-                if groups and cart_obj.items:
-                    result_obj = compare(groups, cart_obj, ignore_banned)
-                    if not result_obj["banned_block"]:   # bị chặn vì domain cấm → không có đề xuất để lưu/gửi
-                        ds_import = output_command_2(result_obj)
-                        save_cart_history(session.get("user"), groups, result_obj, command, text, ds_import)
-        return jsonify({
-            "result": text,
-            "summary": summary,
-            "provider": provider,
-            "provider_display": provider_display,
-            "domains": domains,
-            "banned": banned,
-            "ds_import": ds_import,
-        })
-    except Exception as e:
+        response = cart_operation(original, cart, command, mention, fee, wallet, ignored, data.get("confirmation",""), cart_rule_snapshot())
+        if isinstance(response, tuple):
+            response, result, proposal = response
+            response["history_saved"] = save_cart_history(session.get("user"), result, proposal, response["ds_import"])
+        return jsonify(response)
+    except (CartInputError, InvalidOperation) as e:
+        return jsonify(error="Dữ liệu Cart không hợp lệ; kiểm tra định dạng giá"), 400
+    except Exception:
         log.exception("Error in cart checker run API")
-        return jsonify(error=str(e)), 500
+        return jsonify(error="Lỗi xử lý Cart Checker, vui lòng thử lại"), 500
 
 
 @app.route("/api/cart-checker/history", methods=["GET"])
-@login_required
+@cart_guard
 def api_cart_checker_history():
     db = get_db()
     if db is None:
