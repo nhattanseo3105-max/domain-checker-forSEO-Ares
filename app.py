@@ -5416,9 +5416,18 @@ from decimal import InvalidOperation
 D = Decimal
 ZERO = D("0")
 PROVIDER_DISPLAY = {p.upper(): p for p in RULE_REGISTRARS}
-PROVIDER_RE = r"Namecheap|Dynadot|GoDaddy|Spaceship|Regery|Host\s*Hong\s*Kong|SAV"
+# Canonical names and aliases from Smart Note 6.9.26 (providerCanonical).
+CART_PROVIDER_ALIASES = {
+    "dynadot": "DYNADOT", "dynadot api": "DYNADOT", "dynadot api (new)": "DYNADOT",
+    "namecheap": "NAMECHEAP", "sav": "SAV", "spaceship": "SPACESHIP",
+    "godaddy": "GODADDY", "go daddy": "GODADDY",
+    "regery": "REGERY", "regery.com": "REGERY", "regery api": "REGERY",
+    "hosthongkong": "HOSTHONGKONG", "host hong kong": "HOSTHONGKONG",
+    "hosthongkong.net": "HOSTHONGKONG", "hosthongkong api": "HOSTHONGKONG", "hhk": "HOSTHONGKONG",
+}
+PROVIDER_RE = "|".join(re.escape(k).replace(r"\ ", r"\s+") for k in sorted(CART_PROVIDER_ALIASES, key=len, reverse=True))
 PROVIDER_HEAD = re.compile(r"^(" + PROVIDER_RE + r")(?=\s|:|$)\s*:?\s*", re.I)
-ORDER_RE = re.compile(r"(DM-[A-Z0-9]+)\s*[-–—]\s*", re.I)
+ORDER_RE = re.compile(r"^(DM-[A-Z0-9][A-Z0-9_-]*)\s+[-–—]\s*", re.I)
 PRICE_DIFF_USD, PRICE_DIFF_VND = D("10"), D("260000")
 PRICE_DIFF_REPORT_USD, PRICE_DIFF_REPORT_VND = D("20"), D("460000")
 PRICE_MAX_USD, PRICE_MAX_VND = D("50"), D("1300000")
@@ -5458,6 +5467,7 @@ class CartData:
     errors: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     final_prices: Dict[str, Decimal] = field(default_factory=dict)
+    copy_contract: bool = False
 
 def clean_domain(value):
     value = value.strip().lower().rstrip(".")
@@ -5517,49 +5527,109 @@ def _price_currency(text):
     m = MONEY_RE.fullmatch(text)
     return normalize_currency(m["pre"] or m["post"]) if m and (m["pre"] or m["post"]) else ""
 
+def _clip_line(line):
+    # Normalize clipboard-only separators, not domain labels or order IDs.
+    line = re.sub(r"[\ufeff\u200b\u2060]", "", line)
+    return line.replace("\u00a0", " ").replace("\u202f", " ").strip()
+
 def _domain_line(line):
-    s = re.sub(r"^\s*[-*•]\s+", "", line).strip().replace("**", "").replace(chr(96), "")
+    s = re.sub(r"^\s*[-*•]\s+", "", _clip_line(line)).replace("**", "").replace(chr(96), "").strip()
     parts = s.split(maxsplit=1)
     if not parts:
         return "", ""
     domain = clean_domain(parts[0])
     rest = parts[1].strip() if len(parts) > 1 else ""
-    if rest.startswith(("– ", "— ", "- ")):
-        rest = rest[2:].strip()
-    return domain, rest
+    if domain:
+        if rest.startswith(("– ", "— ", "- ")):
+            rest = rest[2:].strip()
+        return domain, rest
+    # Smart Note supports domain.com-19.48 USD, including a hyphen in the domain.
+    for m in re.finditer(r"[-–—]", s):
+        left, right = s[:m.start()].strip(), s[m.end():].strip()
+        if MONEY_RE.fullmatch(right) and (domain := clean_domain(left)):
+            return domain, right
+    return "", rest
 
 def _prov(value):
-    return re.sub(r"\s+", "", value).upper()
+    return CART_PROVIDER_ALIASES.get(" ".join(value.lower().split()), "UNKNOWN")
+
+def _provider_heading(line):
+    # Only recognize complete headings; do not treat a domain like sav.com as a brand.
+    raw = _clip_line(line).strip("*#_ \t")
+    raw = raw.strip("[]：: \t-–—")
+    return _prov(raw)
+
+def _original_provider_header(line):
+    heading = _provider_heading(line)
+    if heading != "UNKNOWN":
+        return heading, ""
+    raw = re.sub(r"^[*#]+\s*", "", _clip_line(line).replace("**", "")).strip()
+    m = PROVIDER_HEAD.match(raw)
+    if m:
+        tail = raw[m.end():].strip()
+        # Inline provider labels must be followed by an actual order, never by a price.
+        if ORDER_RE.match(tail):
+            return _prov(m[1]), tail
+    bracketed = re.match(r"^\[([^\]]+)\]\s*(.*)$", raw)
+    if bracketed and ORDER_RE.match(bracketed[2]):
+        return _prov(bracketed[1]), bracketed[2]
+    return "UNKNOWN", line
 
 def parse_original_list(text):
     groups, errors = [], []
     provider, current = "UNKNOWN", None
-    for line_no, line in enumerate(text.replace("\u200b", "").splitlines(), 1):
-        s = line.strip().replace("**", "").replace("__", "").strip()
+    by_order = {}
+    embedded_domains = []
+    lines = [_clip_line(x) for x in text.splitlines()]
+    for line_no, s in enumerate(lines, 1):
         if not s:
             continue
-        head = PROVIDER_HEAD.match(s)
-        if head:
-            provider = _prov(head[1])
-            s = s[head.end():].strip()
+        if not groups and s.lower().rstrip(":") in {"đơn", "danh sách gốc", "danh sách gốc (input)"}:
+            continue
+        if s.strip("*#_ :").casefold() == "chưa rõ ncc":
+            provider, current = "UNKNOWN", None
+            continue
+        new_provider, tail = _original_provider_header(s)
+        # Domain-shaped aliases are headings only directly before an order or before any order.
+        if new_provider != "UNKNOWN" and not tail and "." in s and current:
+            following = next((x for x in lines[line_no:] if x), "")
+            if not ORDER_RE.match(following):
+                new_provider = "UNKNOWN"
+        if new_provider != "UNKNOWN":
+            provider, s = new_provider, tail
             if not s:
                 current = None
                 continue
+        s = s.replace("**", "").strip()
         order = ORDER_RE.match(s)
         if order:
             ident = order[1].upper()
             tail = s[order.end():].strip()
-            current = OrderGroup(provider, ident, tail)
-            groups.append(current)
-            # Fast Copy may place domain and price at the end of the header.
-            inline = re.search(r"(?<!\S)(\S+\.\S+)\s+(.+)$", tail)
-            if inline and clean_domain(inline[1]) and MONEY_RE.fullmatch(inline[2].strip()):
-                current.group_name = tail[:inline.start()].strip(" -–—")
-                s = inline[0]
-            else:
-                if inline and clean_domain(inline[1]):
-                    errors.append(f"Dòng {line_no}: không đọc được giá domain nằm trong header ({ident})")
+            inline = None
+            positions = [0] + [m.end() for m in re.finditer(r"\s+", tail)]
+            for pos in positions[-12:]:
+                dom, raw = _domain_line(tail[pos:])
+                if dom and MONEY_RE.fullmatch(raw):
+                    inline = (pos, dom, raw)
+                    break
+            name = tail[:inline[0]].strip(" -–—") if inline else tail
+            key = (provider, ident)
+            current = by_order.get(key)
+            if current is None:
+                current = OrderGroup(provider, ident, name)
+                groups.append(current)
+                by_order[key] = current
+            elif current.group_name != name:
+                errors.append(f"Dòng {line_no}: mã đơn {ident} bị lặp với tên SEO/nhóm khác")
+            if not inline:
+                # The earlier Fast Copy bug put "... mua example.com <price>" in the
+                # header. Report an unreadable purchase domain unless it appears as
+                # a proper item later in the same order. Dots in SEO names alone are fine.
+                explicit = re.search(r"\bmua\s+(\S+)", tail, re.I)
+                if explicit and (embedded := clean_domain(explicit[1])):
+                    embedded_domains.append((line_no, current, embedded))
                 continue
+            s = tail[inline[0]:]
         elif not current:
             errors.append(f"Dòng {line_no}: chưa có mã đơn DM hợp lệ")
             continue
@@ -5574,6 +5644,9 @@ def parse_original_list(text):
             current.domains.append(DomainItem(domain, price, curr))
         except CartInputError:
             errors.append(f"Dòng {line_no}: thiếu/sai giá của {domain} ({current.order_id})")
+    for line_no, group, domain in embedded_domains:
+        if not any(d.domain == domain for d in group.domains):
+            errors.append(f"Dòng {line_no}: {domain} trong header {group.order_id} chưa có giá đọc được")
     if not groups:
         errors.append("Không tìm thấy mã đơn DM trong danh sách gốc")
     for g in groups:
@@ -5608,18 +5681,42 @@ SUMMARY_LABELS = [
 ]
 SKIP_LINE = re.compile(r"^(?:renews?\b|renewal\b|regular price\b|list price\b|original price\b|was\b|you save\b|savings\b|\d+\s*(?:years?|yrs?|months?|năm)\b|(?:duration|quantity|qty|period|term)\b)", re.I)
 def _labeled(line, pattern):
-    m = re.match(r"^(?:" + pattern + r")(?=\s|:|$)\s*:?\s*", line, re.I)
+    m = re.match(r"^(?:" + pattern + r")(?=\s|[:：$₫€£¥]|$)\s*[:：]?\s*", line, re.I)
     return line[m.end():].strip() if m else None
 
+def _cart_heading(line):
+    # Copy Cart 7.4.2 always uses the literal "[Provider] Cart" header.
+    m = re.fullmatch(r"\[([^\]]+)\]\s*(?:shopping\s+)?cart", line, re.I)
+    if m:
+        return _prov(m[1]), True
+    p = _provider_heading(line)
+    if p != "UNKNOWN":
+        return p, False
+    m = re.fullmatch(r"(" + PROVIDER_RE + r")\s+(?:shopping\s+)?cart", line, re.I)
+    if m:
+        return _prov(m[1]), False
+    return None, False
+
 def parse_cart(text, expected_provider="UNKNOWN", default_currency="USD"):
-    lines = [s.strip().replace("**", "").replace("\u00a0", " ") for s in text.splitlines() if s.strip()]
-    brands = set()
-    for line in lines:
-        stripped = re.sub(r"\b[\w-]+(?:\.[\w-]+)+\b", "", line)
-        for m in re.finditer(r"(?<![\w.-])(" + PROVIDER_RE + r")(?![\w.-])", stripped, re.I):
-            brands.add(_prov(m[1]))
+    lines = [_clip_line(s).replace("**", "") for s in text.splitlines() if _clip_line(s)]
+    # Header-only brand detection. Never derive a provider from text inside a domain name.
+    header_indices, explicit_headers, brands = set(), [], set()
+    for idx, line in enumerate(lines):
+        p, explicit = _cart_heading(line)
+        if explicit or (p is not None and "." not in line and (idx == 0 or idx == 1 and lines[0].lower().rstrip(":") == "cart")):
+            header_indices.add(idx)
+            if explicit:
+                explicit_headers.append((idx, p))
+            if p and p != "UNKNOWN":
+                brands.add(p)
     provider = sorted(brands)[0] if len(brands) == 1 else expected_provider
     cart = CartData(provider)
+    cart.copy_contract = bool(explicit_headers)
+    strict_sections = bool(explicit_headers and any(re.fullmatch(r"domain\s+registration\s*:?", x, re.I) for x in lines))
+    if any(p == "UNKNOWN" for _, p in explicit_headers):
+        cart.errors.append("NCC trong tiêu đề Copy Cart không được hỗ trợ")
+    if len(explicit_headers) > 1:
+        cart.errors.append("Có nhiều tiêu đề Copy Cart; chỉ dán một giỏ hàng mỗi lần")
     if len(brands) > 1:
         cart.errors.append("Cart có dấu hiệu của nhiều nhà cung cấp")
     if brands and expected_provider != "UNKNOWN" and brands != {expected_provider}:
@@ -5652,7 +5749,9 @@ def parse_cart(text, expected_provider="UNKNOWN", default_currency="USD"):
             totals.setdefault("global_icann", []).append(raw)
         else:
             totals.setdefault(kind, []).append(raw)
-    for line in lines:
+    for idx, line in enumerate(lines):
+        if idx in header_indices or (idx == 0 and line.lower().rstrip(":") == "cart"):
+            continue
         if pending:
             if MONEY_RE.fullmatch(line):
                 if pending != "skip":
@@ -5662,6 +5761,31 @@ def parse_cart(text, expected_provider="UNKNOWN", default_currency="USD"):
             if pending != "skip":
                 cart.errors.append(f"Thiếu số tiền sau nhãn {pending}")
             pending = None
+        # GoDaddy (and similar carts) put this heading BEFORE each domain.
+        # It is a section boundary only when the next nonblank line is a domain.
+        # When followed by a money line, retain the existing registration-price logic.
+        if re.fullmatch(r"domain\s+registration\s*:?", line, re.I) and idx + 1 < len(lines):
+            next_domain, next_rest = _domain_line(lines[idx + 1])
+            if next_domain and (not next_rest or MONEY_RE.fullmatch(next_rest)):
+                finish()
+                continue
+        # Spaceship 7.4.2 explicitly reports unresolved ICANN. The global fee
+        # belongs to the entire cart, never to the last domain above the summary.
+        if re.match(r"^ICANN\s*fee\s*\(verify\)\s*:", line, re.I):
+            finish()
+            cart.errors.append("Spaceship Copy Cart chưa xác minh được tổng phí ICANN; hãy Copy Cart lại hoặc kiểm tra phí thật")
+            continue
+        unallocated = _labeled(line, r"ICANN\s*fee\s*\(unallocated\)")
+        if unallocated is not None:
+            finish()
+            if provider != "SPACESHIP":
+                cart.errors.append("Chỉ Spaceship Copy Cart dùng dòng ICANN fee (unallocated)")
+            if unallocated:
+                put("global_icann", unallocated)
+            else:
+                pending = "global_icann"
+            cart.warnings.append("Spaceship có ICANN chưa phân bổ theo domain; kiểm tra mức phí thực tế, tool phân bổ theo giá dòng nếu xác nhận")
+            continue
         domain, rest = _domain_line(line)
         if domain and (not rest or MONEY_RE.fullmatch(rest)):
             finish()
@@ -5685,7 +5809,7 @@ def parse_cart(text, expected_provider="UNKNOWN", default_currency="USD"):
             else:
                 pending = kind
             continue
-        raw = _labeled(line, r"icann(?:\s+fee)?")
+        raw = _labeled(line, r"icann(?:\s*fee)?")
         if raw is not None:
             if raw:
                 put("icann", raw)
@@ -5701,8 +5825,8 @@ def parse_cart(text, expected_provider="UNKNOWN", default_currency="USD"):
             continue
         if current and MONEY_RE.fullmatch(line):
             put("bare", line)
-        elif re.search(r"[$₫€£¥]|\b(?:USD|VND|VNĐ|EUR|GBP|HKD|USDT)\b", line, re.I):
-            cart.errors.append(f"Dòng giá không rõ: {line[:80]}")
+        elif strict_sections or re.search(r"[$₫€£¥]|\b(?:USD|VND|VNĐ|EUR|GBP|HKD|USDT)\b", line, re.I):
+            cart.errors.append(f"Dòng Cart không đọc được (dòng {idx+1}): {line[:80]}")
     if pending and pending != "skip":
         cart.errors.append(f"Thiếu số tiền sau nhãn {pending}")
     finish()
@@ -5739,6 +5863,8 @@ def parse_cart(text, expected_provider="UNKNOWN", default_currency="USD"):
             cart.tax_fees = (cart.tax_fees or ZERO) + sum(vals, ZERO)
         elif key == "discount":
             cart.discount = sum((abs(v) for v in vals), ZERO)
+    if cart.copy_contract and cart.total is None and cart.subtotal is None:
+        cart.errors.append("Copy Cart không lấy được Total/Subtotal; kiểm tra trang giỏ và copy lại")
     if not cart.items:
         cart.errors.append("Không đọc được domain nào trong Cart")
     if len(cart.items) > MAX_CART_DOMAINS:
@@ -5775,7 +5901,7 @@ def calculate_prices(cart):
     expected = nominal + (cart.tax_fees or ZERO) - cart.discount
     if cart.subtotal is not None:
         items_sum = sum((i.price for i in cart.items), ZERO)
-        if cart.subtotal not in {nominal, nominal-cart.discount, items_sum, items_sum-cart.discount}:
+        if cart.subtotal not in {nominal, nominal-cart.discount, items_sum, items_sum-cart.discount, expected}:
             cart.errors.append("Subtotal không khớp giá dòng/ICANN/giảm giá")
     if cart.total is not None:
         payable = cart.total
@@ -5786,7 +5912,10 @@ def calculate_prices(cart):
                 cart.errors.append(f"Total không khớp chi tiết ({payable} so với {expected}); kiểm tra coupon/phụ phí")
     else:
         payable = expected
-        cart.warnings.append("Cart không có Grand Total; tính từ giá dòng và phí/giảm giá đã đọc")
+        if cart.subtotal is not None and cart.copy_contract:
+            cart.warnings.append("Copy Cart chỉ xuất Subtotal; đã đối chiếu giá dòng và ICANN/phí, kiểm tra số thực trả trước khi xuất")
+        else:
+            cart.warnings.append("Cart không có Grand Total; tính từ giá dòng và phí/giảm giá đã đọc")
     if payable < 0:
         cart.errors.append("Tổng tiền âm")
     if cart.errors:
@@ -5799,9 +5928,9 @@ def calculate_prices(cart):
         return {}
     return final
 def build_cart(cart_text, groups, fee=0):
-    currencies = {d.currency for g in groups for d in g.domains}
-    default = next(iter(currencies)) if len(currencies) == 1 else "USD"
-    cart = parse_cart(cart_text, groups[0].provider if groups else "UNKNOWN", default)
+    provider = groups[0].provider if groups else "UNKNOWN"
+    default = "VND" if provider == "GODADDY" else "USD"
+    cart = parse_cart(cart_text, provider, default)
     if fee is not None and str(fee).strip():
         try:
             value, curr = parse_price(fee, "USD")
@@ -5931,7 +6060,9 @@ def output_command_2(result):
         missing=[d.domain for d in g.domains if d.domain in result["missing"]]
         lines.append(f"{g.order_id} - {g.group_name}")
         if missing:
-            lines.append(("THIẾU" if valid else "THIẾU TẤT CẢ")+f" ({', '.join(missing)})")
+            # One record for each missing domain: Smart Note 6.9.26 treats each
+            # THIẾU line as an item and looks up missing domains in its text.
+            lines.extend(("THIẾU" if valid else "THIẾU TẤT CẢ") + f" ({d})" for d in missing)
         lines.extend(f"{d} - {_fmt(cart.final_prices[d],cart.currency)}" for d in valid)
         lines.append("")
     return "\n".join(lines).strip()
@@ -6001,6 +6132,11 @@ def cart_operation(original,cart_text,command,mention,fee,wallet,ignored,confirm
         else:
             response["result"]=output_lech_gia(result)
         return response
+    expected_import_currency = "VND" if cart.provider == "GODADDY" else "USD"
+    if cart.final_prices and cart.currency != expected_import_currency:
+        s["errors"].append(f"Smart Note 6.9.26 trả đơn {s['provider']} bằng {expected_import_currency}, nhưng Cart là {cart.currency}. Hãy đổi tiền tệ trên NCC rồi Copy Cart lại; không tự quy đổi tiền thanh toán.")
+        s["warn_ok"] = False
+        response["result"] = _check_text(s)
     if s["errors"] or result["banned_pending"]:
         response["blocked"]=True
         if result["banned_pending"]:
@@ -6375,7 +6511,7 @@ CART_HTML_PAGE = r"""<!DOCTYPE html>
   <header>
     <div style="display:flex; align-items:center; gap: 10px;">
         <a href="/" style="text-decoration:none; color:inherit;"><h1>Domain Cart Checker</h1></a>
-        <span class="badge">Web Edition v6 · Cart 2.0.2</span>
+        <span class="badge">Web Edition v6 · Cart 2.1.0</span>
     </div>
   </header>
 
@@ -6480,7 +6616,7 @@ function toast(msg) {
 }
 
 function isRegery() {
-  return /regery/i.test($("#cart").value) || /^\s*(?:\*\*)?regery\b/im.test($("#original").value);
+  return /^\s*\[regery\]\s*cart\s*$/im.test($("#cart").value) || /^\s*(?:\*\*|#\s*)?regery(?:\.com|\s+api)?(?:\*\*)?(?:\s*:)?\s*(?:$|DM-)/im.test($("#original").value) || /^\s*regery\s*$/im.test($("#cart").value);
 }
 function syncFeeBox() {
   const show = isRegery();
