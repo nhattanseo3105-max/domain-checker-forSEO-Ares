@@ -5950,7 +5950,8 @@ def output_lech_gia(result):
         if rows:
             blocks.append("\n".join([clean_group_name(g.group_name) or "SEO",f"Mã đơn: {g.order_id}",*rows]))
     return "Chênh lệch giá\n\n"+"\n\n".join(blocks)+"\n\nnhờ TT, TP kiểm tra và duyệt mua giúp em" if blocks else "Không có domain lệch giá > 20 USD / 460.000 VNĐ."
-HISTORY_TTL_SEC=max(60,min(_int_env("CART_HISTORY_TTL",3600),30*86400))
+HISTORY_TTL_SEC = 24 * 60 * 60  # mỗi đề xuất lưu đúng 24 giờ
+CART_DEFAULT_MENTION = "@chuot_S8"
 def save_cart_history(user,result,output,ds_import):
     try:
         db=get_db()
@@ -6374,7 +6375,7 @@ CART_HTML_PAGE = r"""<!DOCTYPE html>
   <header>
     <div style="display:flex; align-items:center; gap: 10px;">
         <a href="/" style="text-decoration:none; color:inherit;"><h1>Domain Cart Checker</h1></a>
-        <span class="badge">Web Edition v6 · Cart 2.0</span>
+        <span class="badge">Web Edition v6 · Cart 2.0.2</span>
     </div>
   </header>
 
@@ -6383,6 +6384,7 @@ CART_HTML_PAGE = r"""<!DOCTYPE html>
       <h2>Thao tác</h2>
       <label class="field">Mention</label>
       <select id="mentionSelect">
+        <option value="@chuot_S8" selected>@chuot_S8</option>
         <option value="@Pii_S8_003">@Pii_S8_003</option>
         <option value="@bee_s8_01">@bee_s8_01</option>
         <option value="__custom__">Custom...</option>
@@ -6392,11 +6394,9 @@ CART_HTML_PAGE = r"""<!DOCTYPE html>
       <input type="text" id="walletInput" placeholder="Địa chỉ ví TRC20" autocomplete="off" spellcheck="false"
              value="TRBfqJLUy84t6YvnPGFnju4HnRqgaigZvK" title="Tự lưu, giữ nguyên cho tới khi bạn đổi" />
       <button class="btn btn-violet" data-cmd="step1">🔍 Lọc</button>
-      <button class="btn btn-slate" data-cmd="step2">Đối soát</button>
-      <button class="btn btn-green" data-cmd="1">💡 Đề xuất</button>
-      <button class="btn btn-slate" data-cmd="2">DS import</button>
+      <button class="btn btn-green" data-cmd="1" title="Đối soát, xuất đề xuất và tự chuyển DS import vào Smart Note">💡 Đề xuất</button>
       <button class="btn btn-slate" data-cmd="lechgia">Lệch giá</button>
-      <button class="btn btn-slate" id="btnHistory" title="Xem lại các đơn đã đề xuất còn hiệu lực">🕘 Lịch sử</button>
+      <button class="btn btn-slate" id="btnHistory" title="Xem lại các đơn đã đề xuất trong 24 giờ qua">🕘 Lịch sử</button>
       <button class="btn btn-red" id="btnClear">🗑️ Xóa tất cả</button>
     </div>
   </aside>
@@ -6457,7 +6457,7 @@ CART_HTML_PAGE = r"""<!DOCTYPE html>
 <div class="modal-back" id="historyModal">
   <div class="modal" role="dialog" aria-modal="true" aria-label="Lịch sử đề xuất">
     <div class="modal-head">
-      <h3>🕘 Lịch sử đề xuất</h3>
+      <h3>🕘 Lịch sử đề xuất (24 giờ)</h3>
       <input type="text" id="hSearch" placeholder="Tìm domain hoặc mã đơn (DM-…)" autocomplete="off" spellcheck="false" />
       <button class="modal-x" id="hClose" title="Đóng">✕</button>
     </div>
@@ -6523,9 +6523,9 @@ function getWallet() {
 function getMention() {
   const v = $("#mentionSelect").value;
   if (v === "__custom__") {
-    return ($("#customMention").value || "").trim() || "@Pii_S8_003";
+    return ($("#customMention").value || "").trim() || "@chuot_S8";
   }
-  return v;
+  return v || "@chuot_S8";
 }
 
 $("#mentionSelect").addEventListener("change", () => {
@@ -6788,7 +6788,7 @@ async function run(cmd) {
         toast("Đã đặt DS import vào hàng chờ Smart Note · kiểm tra tab IMPORT");
       } catch (err) { toast("Không chuyển được DS import · hãy copy thủ công"); }
     }
-    const labels={step1:"Đã lọc domain",step2:"Đã đối soát", "1":"Đã xuất đề xuất","2":"Đã xuất DS import",lechgia:"Đã lọc domain lệch giá"};
+    const labels={step1:"Đã lọc domain",step2:"Đã đối soát", "1":"Đã đối soát và xuất đề xuất","2":"Đã xuất DS import",lechgia:"Đã lọc domain lệch giá"};
     $("#status").textContent = (labels[cmd] || "Xong") + (data.history_saved === false ? " · chưa lưu được lịch sử" : "");
   } catch(e) {
     if(id===requestId){toast(e.message || "Lỗi kết nối server");$("#status").textContent="Lỗi xử lý";}
@@ -6890,7 +6890,7 @@ function renderHistory() {
   if (!items.length) {
     const e = document.createElement("div");
     e.className = "h-empty";
-    e.textContent = historyItems.length ? "Không tìm thấy kết quả phù hợp" : "Chưa có đơn nào được đề xuất trong 1 giờ qua";
+    e.textContent = historyItems.length ? "Không tìm thấy kết quả phù hợp" : "Chưa có đơn nào được đề xuất trong 24 giờ qua";
     list.appendChild(e);
     return;
   }
@@ -6900,7 +6900,8 @@ function renderHistory() {
     const meta = mk("div", "h-meta");
     const t = new Date(it.created_at);
     const left = Math.max(0, Math.round((new Date(it.expires_at) - Date.now()) / 60000));
-    const m1 = mk("span"); m1.append("🕒 ", mk("b", "", t.toLocaleTimeString("vi-VN")), ` · còn ${left} phút`);
+    const leftText = left >= 60 ? Math.floor(left / 60) + " giờ " + (left % 60) + " phút" : left + " phút";
+    const m1 = mk("span"); m1.append("🕒 ", mk("b", "", t.toLocaleString("vi-VN", {day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"})),  " · còn " + leftText);
     const m2 = mk("span"); m2.append("NCC: ", mk("b", "", it.provider || "—"));
     const m3 = mk("span"); m3.append("Mã đơn: ", mk("b", "", (it.order_ids || []).join(", ")));
     const m4 = mk("span"); m4.append("Domain: ", mk("b", "", (it.domains || []).join(", ")));
@@ -7017,7 +7018,7 @@ def api_cart_checker_run():
             return jsonify(error="Sai kiểu dữ liệu: " + key), 400
     original, cart = data.get("original", ""), data.get("cart", "")
     command = data.get("command", "")
-    mention = data.get("mention") or "@Pii_S8_003"
+    mention = data.get("mention") or CART_DEFAULT_MENTION
     if command not in ("step1", "step2", "1", "2", "lechgia"):
         return jsonify(error="Lệnh không hợp lệ"), 400
     if not original.strip() or (command != "step1" and not cart.strip()):
