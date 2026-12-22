@@ -126,14 +126,13 @@ _DUMMY_HASH = generate_password_hash("dummy-password")
 # MONGODB ATLAS  (users · đuôi cấm/cho phép · domain cấm)
 # ==========================================
 # Khuyến nghị: đặt MONGODB_URI trong Environment của Render thay vì để trong code.
-MONGODB_URI = os.environ.get("MONGODB_URI", "").strip()
+MONGODB_URI = os.environ.get("MONGODB_URI") or (
+    "mongodb+srv://nhattanseo3105_db_user:HeSauzpD4Vn3fbfA@cluster0.lhnikju.mongodb.net/?appName=Cluster0"
+)
 MONGODB_DB = os.environ.get("MONGODB_DB", "domain_checker")
 
 ADMIN_USERNAME = "admin"                      # CHỈ tài khoản tên "admin" mới có quyền quản trị
-DEFAULT_ADMIN_PASSWORD = os.environ.get("ADMIN_DEFAULT_PASSWORD", "")
-if DEFAULT_ADMIN_PASSWORD and len(DEFAULT_ADMIN_PASSWORD) < 12:
-    log.warning("ADMIN_DEFAULT_PASSWORD phải có ít nhất 12 ký tự để tạo admin mới")
-    DEFAULT_ADMIN_PASSWORD = ""
+DEFAULT_ADMIN_PASSWORD = os.environ.get("ADMIN_DEFAULT_PASSWORD") or "ares#3105"
 
 REGISTRARS = ["Namecheap", "GoDaddy", "Dynadot", "Spaceship", "SAV"]
 RULE_REGISTRARS = REGISTRARS + ["Regery", "HostHongKong"]
@@ -198,7 +197,7 @@ def _ensure_schema(db):
     db.tld_rules.create_index("registrar", unique=True)
     _ensure_extra_schema(db)
     now = _now()
-    if DEFAULT_ADMIN_PASSWORD and db.users.find_one({"username_lower": ADMIN_USERNAME}, {"_id": 1}) is None:
+    if db.users.find_one({"username_lower": ADMIN_USERNAME}, {"_id": 1}) is None:
         try:
             db.users.insert_one({
                 "username": ADMIN_USERNAME, "username_lower": ADMIN_USERNAME,
